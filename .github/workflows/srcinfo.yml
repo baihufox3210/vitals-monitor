@@ -1,0 +1,44 @@
+
+name: Update SRCINFO
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - PKGBUILD
+      - .SRCINFO
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  srcinfo:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Install makepkg dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed base-devel
+
+      - name: Generate SRCINFO
+        run: |
+          makepkg --printsrcinfo > .SRCINFO
+
+      - name: Commit SRCINFO
+        run: |
+          if ! git diff --quiet -- .SRCINFO; then
+            git config user.name "github-actions[bot]"
+            git config user.email \
+              "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .SRCINFO
+            git commit -m "Update .SRCINFO"
+            git push
+          fi
+
