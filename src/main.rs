@@ -12,6 +12,18 @@ mod system;
 
 use gtk::{Application, prelude::*};
 
+/// Let the GLib main loop run shutdown handlers when systemd stops the service.
+fn graceful_shutdown(app: &Application) {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let weak = app.downgrade();
+        glib_unix::unix_signal_add_local_once(signal, move || {
+            if let Some(app) = weak.upgrade() {
+                app.quit();
+            }
+        });
+    }
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
@@ -26,13 +38,15 @@ fn main() {
             std::process::exit(1);
         };
         println!(
-            "Native {:.2} FPS, output {}, average {:.2} ms, peak {:.2} ms",
+            "Native {:.2} FPS, output {}, average {:.2} ms, peak {}",
             sample.render,
             sample
                 .generated
                 .map_or("--".into(), |fps| format!("~{fps:.2} FPS")),
             sample.average_ms,
-            sample.peak_ms
+            sample
+                .peak_ms
+                .map_or_else(|| "--".into(), |v| format!("{v:.2} ms"))
         );
         return;
     }
@@ -64,6 +78,7 @@ fn main() {
         Some("io.github.vitalsmonitor.VitalsMonitor"),
         Default::default(),
     );
+    app.connect_startup(graceful_shutdown);
     app.connect_activate(|app| {
         if let Some(window) = app
             .windows()
