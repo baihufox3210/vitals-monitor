@@ -197,6 +197,8 @@ pub struct Config {
     pub gnumon: String,
     #[serde(default)]
     pub blacklist: Vec<BlacklistEntry>,
+    /// `GpuChoice::id` of the GPU to monitor; empty means automatic.
+    pub gpu: String,
 }
 
 impl Default for Config {
@@ -231,6 +233,7 @@ impl Config {
                 .map(|home| format!("{home}/gnumon/build/gnumon-cli"))
                 .unwrap_or_default(),
             blacklist: Vec::new(),
+            gpu: String::new(),
         }
     }
 }
@@ -509,6 +512,10 @@ impl Config {
     }
 
     /// The GPU to monitor, or `None` for automatic.
+    pub fn gpu_selection(&self) -> Option<&str> {
+        Some(self.gpu.trim()).filter(|id| !id.is_empty())
+    }
+
     pub fn wants(&self, metric: Metric) -> bool {
         self.tiles
             .iter()
@@ -758,6 +765,17 @@ pub(super) mod tests {
         for key in ["x", "y", "width"] {
             assert!(disk[key].as_i64().unwrap() >= 200, "{key}");
         }
+    }
+
+    #[test]
+    fn gpu_defaults_to_automatic_and_round_trips() {
+        let config = Config::parse(br#"{"timing_path":""}"#).unwrap();
+        assert_eq!(config.gpu, "");
+        assert_eq!(config.gpu_selection(), None);
+        let fx = Fixture::new("gpu", Some(RICH));
+        let saved = fx.update(json!({"gpu": " pci:0000:01:00.0 "})).unwrap();
+        assert_eq!(saved.gpu_selection(), Some("pci:0000:01:00.0"));
+        assert_eq!(fx.disk()["width"], 300, "other settings stay");
     }
 
     #[test]

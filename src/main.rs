@@ -38,6 +38,16 @@ fn main() {
     match command.and_then(|arg| arg.into_string().ok()).as_deref() {
         Some("--read-config") => std::process::exit(dms::read_config()),
         Some("--nvml") => std::process::exit(system::nvml_worker()),
+        Some("--list-gpus") => match serde_json::to_string(&system::gpu_devices()) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
         Some("--hud") => std::process::exit(dms::run(&["vitals-monitor".into(), "serve".into()])),
         Some("--control") => {
             let mut command = vec!["vitals-monitor".into(), "control".into()];

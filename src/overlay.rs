@@ -153,6 +153,7 @@ impl Overlay {
             if hud.config.gnumon != config.gnumon {
                 hud.gnumon.stop();
             }
+            hud.system.set_gpu(config.gpu_selection());
             let layout = Layout::of(&config);
             hud.config = config;
             hud.last_system = None;

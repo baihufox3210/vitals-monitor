@@ -240,7 +240,7 @@ fn provider(text: &str) -> Result<CssProvider, String> {
 
 /// What a client may rely on. Clients that see no list assume the original protocol, in which every
 /// request carries the complete settings.
-const CAPABILITIES: &[&str] = &["patch", "status"];
+const CAPABILITIES: &[&str] = &["patch", "status", "gpu"];
 
 pub fn read_config() -> i32 {
     let document = Config::load().and_then(|config| {

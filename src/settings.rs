@@ -3,6 +3,7 @@ use crate::{
     dms::stylesheet,
     overlay::Overlay,
     status::{Level, Row},
+    system::gpu_devices,
 };
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider,
@@ -554,6 +555,15 @@ pub fn open(app: &Application) {
     );
     note.set_wrap(true);
     sources.append(&note);
+    sources.append(&label("GPU", "group-title"));
+    let gpu = gpu_picker(&config.gpu);
+    field(&sources, "監控 GPU", &gpu.drop);
+    let gpu_note = label(
+        "「自動」會挑選主要 GPU。只有更改選擇並按「套用變更」才會寫入此設定。",
+        "muted",
+    );
+    gpu_note.set_wrap(true);
+    sources.append(&gpu_note);
     sources.append(&label("診斷", "group-title"));
     let (diagnostics, cells) = diagnostics_group();
     sources.append(&diagnostics);
@@ -618,6 +628,9 @@ pub fn open(app: &Application) {
             target: target.text().trim().to_string(),
             timing_path: timing.text().trim().to_string(),
             gnumon: gnumon.text().trim().to_string(),
+            gpu: gpu
+                .selected_id()
+                .unwrap_or_else(|| shown.borrow().gpu.clone()),
             ..shown.borrow().clone()
         }
     });
@@ -841,6 +854,44 @@ fn watch_diagnostics(
     window.connect_visible_notify(move |_| on_window());
     // `present` maps the window after this returns.
     glib::idle_add_local_once(move || sync());
+}
+
+// ---- GPU selection -------------------------------------------------------------------------
+
+struct GpuPicker {
+    drop: DropDown,
+    /// Persisted value per row; the empty string is automatic selection.
+    ids: Vec<String>,
+}
+
+impl GpuPicker {
+    fn selected_id(&self) -> Option<String> {
+        self.ids.get(self.drop.selected() as usize).cloned()
+    }
+}
+
+fn gpu_picker(current: &str) -> GpuPicker {
+    let mut ids = vec![String::new()];
+    let mut names = vec!["自動".to_string()];
+    for choice in gpu_devices() {
+        names.push(format!("{} ({})", choice.name, choice.pci));
+        ids.push(choice.id);
+    }
+    // A saved GPU that is not present now stays selectable, so merely opening this window and
+    // applying never silently replaces it.
+    let selected = match ids.iter().position(|id| id == current) {
+        Some(index) => index,
+        None => {
+            names.push(format!("未偵測到：{current}"));
+            ids.push(current.to_string());
+            ids.len() - 1
+        }
+    };
+    let strings: Vec<&str> = names.iter().map(String::as_str).collect();
+    let drop = DropDown::from_strings(&strings);
+    drop.set_selected(selected as u32);
+    drop.update_property(&[gtk::accessible::Property::Label("監控 GPU")]);
+    GpuPicker { drop, ids }
 }
 
 fn add_page(stack: &gtk::Stack, page: &GtkBox, name: &str, title: &str) {

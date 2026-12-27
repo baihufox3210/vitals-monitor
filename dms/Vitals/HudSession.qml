@@ -34,6 +34,12 @@ Item {
     property var diagnostics: null
     property bool diagnosticsBusy: false
 
+    // GPUs the installed binary can monitor (`--list-gpus`). A binary without that flag leaves
+    // the list empty and gpusError set; the GPU row is only shown when read-config has "gpu".
+    property var gpus: []
+    property bool gpusLoaded: false
+    property string gpuError: ""
+
     function touch(key) {
         if (!touched[key])
             touched = Object.assign({}, touched, {
@@ -124,6 +130,38 @@ Item {
             diagnostics = data.service === "stopped" ? note("Vitals Monitor 服務尚未啟動。按「預覽」或「套用」後會啟動並開始診斷。", "info") : data;
         } catch (error) {
             diagnostics = note("診斷資料格式不相容，請更新 Vitals Monitor 執行檔。", "warn");
+        }
+    }
+
+    function missing(code) {
+        return code === 127 ? "找不到 Vitals Monitor，請確認已安裝至 ~/.local/bin/vitals-monitor。" : "";
+    }
+
+    function loadGpus() {
+        if (closing || gpuRequest.running)
+            return;
+        gpuRequest.command = ["/usr/bin/env", executable, "--list-gpus"];
+        gpuRequest.running = true;
+    }
+
+    function finishGpus(code, status) {
+        if (closing)
+            return;
+        gpusLoaded = true;
+        if (code !== 0 || status !== 0) {
+            gpus = [];
+            gpuError = missing(code) || gpuStderr.text.trim() || "無法列出 GPU，請更新 Vitals Monitor 執行檔。";
+            return;
+        }
+        try {
+            const data = JSON.parse(gpuOutput.text);
+            if (!Array.isArray(data))
+                throw new Error("format");
+            gpus = data.filter(g => g && typeof g.id === "string");
+            gpuError = "";
+        } catch (error) {
+            gpus = [];
+            gpuError = "GPU 清單格式不相容，請更新 Vitals Monitor 執行檔。";
         }
     }
 
@@ -254,4 +292,15 @@ Item {
         }
         onExited: (code, status) => session.finishStatus(code, status)
     }
+    Process {
+        id: gpuRequest
+        stdout: StdioCollector {
+            id: gpuOutput
+        }
+        stderr: StdioCollector {
+            id: gpuStderr
+        }
+        onExited: (code, status) => session.finishGpus(code, status)
+    }
+
 }

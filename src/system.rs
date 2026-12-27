@@ -1,7 +1,14 @@
 use crate::config::{Config, Metric};
 use libloading::Library;
+mod fdinfo;
+#[cfg(test)]
+mod fixture;
+mod gpu;
+
+pub use gpu::gpu_devices;
+
 use std::{
-    ffi::c_void,
+    ffi::{CString, c_char, c_void},
     fmt::Write as _,
     fs::{self, File},
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
@@ -41,7 +48,8 @@ struct Nvml {
 }
 
 impl Nvml {
-    fn open() -> Option<Self> {
+    /// `pci: None` opens device index 0; `Some("0000:01:00.0")` opens by PCI bus id.
+    fn open(pci: Option<&str>) -> Option<Self> {
         unsafe {
             let lib = Library::new("libnvidia-ml.so.1").ok()?;
             let init = *lib
@@ -50,11 +58,30 @@ impl Nvml {
             let shutdown = *lib
                 .get::<unsafe extern "C" fn() -> i32>(b"nvmlShutdown")
                 .ok()?;
-            let handle = *lib
+            let by_index = lib
                 .get::<unsafe extern "C" fn(u32, *mut Device) -> i32>(
                     b"nvmlDeviceGetHandleByIndex_v2",
                 )
-                .ok()?;
+                .ok()
+                .map(|s| *s);
+            let by_pci = lib
+                .get::<unsafe extern "C" fn(*const c_char, *mut Device) -> i32>(
+                    b"nvmlDeviceGetHandleByPciBusId_v2",
+                )
+                .or_else(|_| {
+                    lib.get::<unsafe extern "C" fn(*const c_char, *mut Device) -> i32>(
+                        b"nvmlDeviceGetHandleByPciBusId",
+                    )
+                })
+                .ok()
+                .map(|s| *s);
+            let bus_id = match pci {
+                Some(id) => Some(CString::new(gpu::parse_id(id)?).ok()?),
+                None => None,
+            };
+            if bus_id.is_some() && by_pci.is_none() || bus_id.is_none() && by_index.is_none() {
+                return None;
+            }
             let utilization = *lib.get(b"nvmlDeviceGetUtilizationRates").ok()?;
             let memory = *lib.get(b"nvmlDeviceGetMemoryInfo").ok()?;
             let temp = *lib.get(b"nvmlDeviceGetTemperature").ok()?;
@@ -68,7 +95,12 @@ impl Nvml {
                 return None;
             }
             let mut device = std::ptr::null_mut();
-            if handle(0, &mut device) != 0 {
+            let status = match (&bus_id, by_pci, by_index) {
+                (Some(id), Some(lookup), _) => lookup(id.as_ptr(), &mut device),
+                (None, _, Some(lookup)) => lookup(0, &mut device),
+                _ => -1,
+            };
+            if status != 0 {
                 shutdown();
                 return None;
             }
@@ -128,11 +160,27 @@ impl Drop for Nvml {
     }
 }
 
+/// Default `--nvml` entry point. Reads an optional PCI id from the argument after `--nvml`, which
+/// is how the client passes the selected GPU, so `main` needs no change to support selection.
 pub fn nvml_worker() -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    let selection = args
+        .iter()
+        .position(|a| a == "--nvml")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str);
+    nvml_worker_for(selection)
+}
+
+/// NVML worker for `selection`: `None`/empty is device index 0, otherwise a PCI bus id (with or
+/// without the `pci:` prefix). A selection NVML cannot open exits non-zero instead of falling back
+/// to another GPU.
+pub fn nvml_worker_for(selection: Option<&str>) -> i32 {
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
     }
-    let Some(nvml) = Nvml::open() else {
+    let selection = selection.filter(|s| !s.trim().is_empty());
+    let Some(nvml) = Nvml::open(selection) else {
         return 1;
     };
     let stdin = io::stdin();
@@ -171,6 +219,8 @@ struct GpuSnapshot {
     fan: Option<u64>,
     vram_used: Option<u64>,
     vram_total: Option<u64>,
+    /// `util` is the game process's render-engine activity, not whole-device load.
+    util_process_only: bool,
 }
 
 impl GpuSnapshot {
@@ -195,72 +245,72 @@ impl GpuSnapshot {
             fan,
             vram_used,
             vram_total,
+            util_process_only: false,
         })
     }
 
     fn format_gpu(self, config: &Config) -> Option<String> {
         let mut out = String::new();
-        if config.wants_field(Metric::Gpu, "util") {
-            let u = self.util?;
-            push_part(&mut out, |s| {
-                let _ = write!(s, "{u}%");
+        let mut any = false;
+        // Unavailable values show as "—" so the rest of the tile still renders.
+        let mut part = |value: Option<String>| {
+            push_part(&mut out, |s| match value {
+                Some(v) => {
+                    any = true;
+                    s.push_str(&v);
+                }
+                None => s.push('—'),
             });
+        };
+        if config.wants_field(Metric::Gpu, "util") {
+            // Process-only figures are labelled so they are never read as whole-GPU load.
+            let suffix = if self.util_process_only { " proc" } else { "" };
+            part(self.util.map(|u| format!("{u}%{suffix}")));
         }
         if config.wants_field(Metric::Gpu, "temp") {
-            push_part(&mut out, |s| match self.temp {
-                Some(t) => {
-                    let _ = write!(s, "{t}°C");
-                }
-                None => s.push('—'),
-            });
+            part(self.temp.map(|t| format!("{t}°C")));
         }
         if config.wants_field(Metric::Gpu, "clock") {
-            push_part(&mut out, |s| match self.sm_clock {
-                Some(c) => {
-                    let _ = write!(s, "{c}MHz");
-                }
-                None => s.push('—'),
-            });
+            part(self.sm_clock.map(|c| format!("{c}MHz")));
         }
         if config.wants_field(Metric::Gpu, "power") {
-            push_part(&mut out, |s| match self.power_mw {
-                Some(p) => {
-                    let _ = write!(s, "{}W", (p + 500) / 1000);
-                }
-                None => s.push('—'),
-            });
+            part(self.power_mw.map(|p| format!("{}W", (p + 500) / 1000)));
         }
         if config.wants_field(Metric::Gpu, "fan")
             && let Some(f) = self.fan
         {
-            push_part(&mut out, |s| {
-                let _ = write!(s, "F{f}%");
-            });
+            part(Some(format!("F{f}%")));
         }
-        (!out.is_empty()).then_some(out)
+        any.then_some(out)
     }
 
     fn format_vram(self, config: &Config) -> Option<String> {
         let mut out = String::new();
+        let mut any = false;
+        let mut part = |value: Option<String>| {
+            push_part(&mut out, |s| match value {
+                Some(v) => {
+                    any = true;
+                    s.push_str(&v);
+                }
+                None => s.push('—'),
+            });
+        };
         if config.wants_field(Metric::Vram, "used") {
-            let (used, total) = (self.vram_used?, self.vram_total?);
-            push_part(&mut out, |s| {
-                let _ = write!(
-                    s,
+            part(self.vram_used.zip(self.vram_total).map(|(used, total)| {
+                format!(
                     "{:.1} / {:.1} GiB",
                     used as f64 / 1073741824.,
                     total as f64 / 1073741824.
-                );
-            });
+                )
+            }));
         }
         if config.wants_field(Metric::Vram, "clock")
             && let Some(clk) = self.mem_clock
         {
-            push_part(&mut out, |s| {
-                let _ = write!(s, "{clk}MHz");
-            });
+            part(Some(format!("{clk}MHz")));
         }
-        (!out.is_empty()).then_some(out)
+        any.then_some(out)
     }
 }
 
@@ -291,11 +341,18 @@ struct NvmlClient {
     /// When the one outstanding request was written. Requests never queue behind a slow worker,
     /// so the pipe cannot fill and every reply is fresh.
     pending: Option<Instant>,
+    /// PCI bus id of the GPU the worker opens; `None` is device index 0.
+    pci: Option<String>,
 }
 
-fn spawn_worker() -> io::Result<Child> {
-    Command::new(std::env::current_exe()?)
-        .arg("--nvml")
+fn worker_command(exe: PathBuf, pci: Option<&str>) -> Command {
+    let mut command = Command::new(exe);
+    command.arg("--nvml").args(pci);
+    command
+}
+
+fn spawn_worker(pci: Option<&str>) -> io::Result<Child> {
+    worker_command(std::env::current_exe()?, pci)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -304,7 +361,8 @@ fn spawn_worker() -> io::Result<Child> {
 
 impl NvmlClient {
     fn sample(&mut self, active: bool) -> Option<GpuSnapshot> {
-        self.sample_with(active, spawn_worker)
+        let pci = self.pci.clone();
+        self.sample_with(active, move || spawn_worker(pci.as_deref()))
     }
 
     fn sample_with(
@@ -576,7 +634,7 @@ fn format_uptime(secs: u64) -> String {
 
 #[derive(Default)]
 pub struct System {
-    nvml: NvmlClient,
+    gpu: gpu::GpuMonitor,
     ticks: Option<(u64, u64)>,
     sensor: Option<Option<PathBuf>>,
     nvmes: Option<Vec<PathBuf>>,
@@ -591,7 +649,7 @@ pub struct System {
 
 impl System {
     pub fn release(&mut self) {
-        self.nvml.stop();
+        self.gpu.stop();
         self.ticks = None;
         self.proc_prev = None;
         self.io_prev = None;
@@ -599,6 +657,12 @@ impl System {
         if self.buf.capacity() > 16384 {
             self.buf = String::new();
         }
+    }
+
+    /// Selects the GPU to monitor: a `GpuChoice::id`, or `None`/`""`/`"auto"` for automatic
+    /// (NVIDIA device 0 when present, as before). Switching restarts the backend.
+    pub fn set_gpu(&mut self, selection: Option<&str>) {
+        self.gpu.set_selection(selection);
     }
 
     pub fn sample(
@@ -609,7 +673,11 @@ impl System {
     ) {
         let wants_gpu = config.wants(Metric::Gpu);
         let wants_vram = config.wants(Metric::Vram);
-        let snap = self.nvml.sample(wants_gpu || wants_vram);
+        let request = gpu::Request {
+            pid,
+            want_util: config.wants_field(Metric::Gpu, "util"),
+        };
+        let snap = self.gpu.sample(wants_gpu || wants_vram, request);
         if wants_gpu {
             emit(
                 Metric::Gpu,
@@ -925,7 +993,7 @@ impl System {
 
 #[cfg(test)]
 mod tests {
-    use super::{NVML_REPLY_TIMEOUT, NvmlClient};
+    use super::{GpuSnapshot, NVML_REPLY_TIMEOUT, NvmlClient, worker_command};
     use std::{
         io,
         process::{Child, Command, Stdio},
@@ -941,6 +1009,59 @@ mod tests {
                 .stderr(Stdio::null())
                 .spawn()
         }
+    }
+
+    #[test]
+    fn partial_results_survive_missing_utilisation_and_process_only_is_labelled() {
+        let config = crate::config::Config::default();
+        let snap = GpuSnapshot {
+            temp: Some(61),
+            sm_clock: Some(1800),
+            ..GpuSnapshot::default()
+        };
+        assert_eq!(
+            snap.format_gpu(&config).as_deref(),
+            Some("—  61°C  1800MHz  —")
+        );
+        let proc_only = GpuSnapshot {
+            util: Some(12),
+            util_process_only: true,
+            ..snap
+        };
+        assert_eq!(
+            proc_only.format_gpu(&config).as_deref(),
+            Some("12% proc  61°C  1800MHz  —")
+        );
+        // Nothing known at all stays "--" (None) rather than a row of dashes or zeros.
+        assert_eq!(GpuSnapshot::default().format_gpu(&config), None);
+        assert_eq!(GpuSnapshot::default().format_vram(&config), None);
+        let vram = GpuSnapshot {
+            vram_used: Some(1 << 30),
+            vram_total: Some(8 << 30),
+            ..GpuSnapshot::default()
+        };
+        assert_eq!(vram.format_vram(&config).as_deref(), Some("1.0 / 8.0 GiB"));
+        let used_only = GpuSnapshot {
+            vram_used: Some(1 << 30),
+            ..GpuSnapshot::default()
+        };
+        assert_eq!(
+            used_only.format_vram(&config),
+            None,
+            "half a pair is not VRAM"
+        );
+    }
+
+    #[test]
+    fn nvml_worker_selection_is_passed_as_a_pci_argument() {
+        let args = |pci: Option<&str>| -> Vec<String> {
+            worker_command("true".into(), pci)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(args(None), ["--nvml"]);
+        assert_eq!(args(Some("0000:01:00.0")), ["--nvml", "0000:01:00.0"]);
     }
 
     #[test]
