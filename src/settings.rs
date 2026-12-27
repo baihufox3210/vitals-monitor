@@ -1,11 +1,12 @@
 use crate::{
     config::{Config, Metric, Tile},
+    dms::stylesheet,
     overlay::Overlay,
 };
 use gtk::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ComboBoxText,
-    CssProvider, Entry, FlowBox, Frame, Label, ListBox, Orientation, ScrolledWindow, SpinButton,
-    TextView, gdk, glib, prelude::*,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider,
+    DropDown, Entry, FlowBox, Frame, Label, ListBox, ListBoxRow, Orientation, ScrolledWindow,
+    SpinButton, TextView, gdk, glib, prelude::*,
 };
 use std::{cell::RefCell, collections::HashSet, rc::Rc};
 
@@ -14,30 +15,31 @@ const THEME: &str = include_str!("theme.css");
 fn label(text: &str, class: &str) -> Label {
     let label = Label::new(Some(text));
     label.set_xalign(0.);
-    label.style_context().add_class(class);
+    label.add_css_class(class);
     label
 }
 
 fn button(text: &str, class: &str) -> Button {
     let button = Button::with_label(text);
-    button.style_context().add_class(class);
+    button.add_css_class(class);
     button
 }
 
 fn field(group: &GtkBox, title: &str, widget: &impl IsA<gtk::Widget>) {
     let row = GtkBox::new(Orientation::Horizontal, 12);
-    row.pack_start(&label(title, "field-title"), false, false, 0);
-    row.pack_end(widget, true, true, 0);
-    group.pack_start(&row, false, false, 0);
+    row.append(&label(title, "field-title"));
+    widget.set_hexpand(true);
+    row.append(widget);
+    group.append(&row);
 }
 
 fn page(title: &str, description: &str) -> GtkBox {
     let box_ = GtkBox::new(Orientation::Vertical, 12);
-    box_.style_context().add_class("page");
-    box_.pack_start(&label(title, "section-title"), false, false, 0);
+    box_.add_css_class("page");
+    box_.append(&label(title, "section-title"));
     let subtitle = label(description, "muted");
-    subtitle.set_line_wrap(true);
-    box_.pack_start(&subtitle, false, false, 0);
+    subtitle.set_wrap(true);
+    box_.append(&subtitle);
     box_
 }
 
@@ -73,6 +75,19 @@ fn drop_index(source: usize, target: usize, after: bool, count: usize) -> Option
     Some(slot - usize::from(source < slot))
 }
 
+/// The rows of a list in order. GTK 4 containers expose children only as a sibling chain.
+fn rows(list: &ListBox) -> Vec<ListBoxRow> {
+    let mut rows = Vec::new();
+    let mut child = list.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if let Ok(row) = widget.downcast::<ListBoxRow>() {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
 fn move_tile(
     list: &ListBox,
     tiles: &Rc<RefCell<Vec<Tile>>>,
@@ -88,16 +103,22 @@ fn move_tile(
         drop(state);
         tile_list(list, tiles, expanded);
     }
-    if focus
-        && let Some(handle) = list
-            .row_at_index(to as i32)
-            .and_then(|row| row.child())
-            .and_then(|child| child.downcast::<GtkBox>().ok())
-            .and_then(|wrapper| wrapper.children().first().cloned())
-            .and_then(|w| w.downcast::<GtkBox>().ok())
-            .and_then(|row| row.children().first().cloned())
-    {
-        handle.grab_focus();
+    if focus {
+        // The rows were just rebuilt; focus the moved tile's grip once GTK has settled them, so
+        // repeated arrow presses keep working.
+        let list = list.downgrade();
+        glib::idle_add_local_once(move || {
+            // row > wrapper > content > grip
+            if let Some(handle) = list
+                .upgrade()
+                .and_then(|list| list.row_at_index(to as i32))
+                .and_then(|row| row.child())
+                .and_then(|wrapper| wrapper.first_child())
+                .and_then(|content| content.first_child())
+            {
+                handle.grab_focus();
+            }
+        });
     }
 }
 
@@ -106,34 +127,42 @@ fn tile_list(
     tiles: &Rc<RefCell<Vec<Tile>>>,
     expanded: &Rc<RefCell<HashSet<Metric>>>,
 ) {
-    for child in list.children() {
+    while let Some(child) = list.first_child() {
         list.remove(&child);
     }
     for (index, tile) in tiles.borrow().iter().enumerate() {
-        let row = gtk::ListBoxRow::new();
+        let row = ListBoxRow::new();
         row.set_activatable(false);
         row.set_selectable(false);
-        row.style_context().add_class("tile-row");
+        row.add_css_class("tile-row");
         let wrapper = GtkBox::new(Orientation::Vertical, 4);
-        row.add(&wrapper);
+        row.set_child(Some(&wrapper));
 
         let content = GtkBox::new(Orientation::Horizontal, 12);
-        wrapper.pack_start(&content, false, false, 0);
+        wrapper.append(&content);
 
-        let grip = gtk::EventBox::new();
-        grip.set_can_focus(true);
-        grip.style_context().add_class("grip");
+        let grip = GtkBox::new(Orientation::Horizontal, 0);
+        grip.set_focusable(true);
+        grip.add_css_class("grip");
         grip.set_tooltip_text(Some("拖曳重新排序，或聚焦後按方向鍵"));
-        if let Some(accessible) = grip.accessible() {
-            accessible.set_name(&format!("Reorder {}", tile.metric.title()));
-        }
+        grip.set_cursor_from_name(Some("grab"));
+        grip.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Reorder {}",
+            tile.metric.title()
+        ))]);
         let dots = gtk::DrawingArea::new();
-        dots.set_size_request(16, 20);
-        dots.connect_draw(|widget, cr| {
-            let color = widget.style_context().color(gtk::StateFlags::NORMAL);
-            cr.set_source_rgba(color.red(), color.green(), color.blue(), color.alpha());
-            let x = f64::from(widget.allocated_width()) / 2.;
-            let y = f64::from(widget.allocated_height()) / 2.;
+        dots.set_content_width(16);
+        dots.set_content_height(20);
+        dots.set_draw_func(|widget, cr, width, height| {
+            let color = widget.color();
+            cr.set_source_rgba(
+                f64::from(color.red()),
+                f64::from(color.green()),
+                f64::from(color.blue()),
+                f64::from(color.alpha()),
+            );
+            let x = f64::from(width) / 2.;
+            let y = f64::from(height) / 2.;
             for dx in [-2.6, 2.6] {
                 for dy in [-5.2, 0., 5.2] {
                     cr.new_sub_path();
@@ -141,26 +170,15 @@ fn tile_list(
                 }
             }
             let _ = cr.fill();
-            glib::Propagation::Proceed
         });
-        grip.add(&dots);
-        grip.connect_enter_notify_event(|button, _| {
-            if let Some(window) = button.window() {
-                window.set_cursor(gdk::Cursor::from_name(&window.display(), "grab").as_ref());
-            }
-            glib::Propagation::Proceed
-        });
-        content.pack_start(&grip, false, false, 0);
+        grip.append(&dots);
+        content.append(&grip);
         let words = GtkBox::new(Orientation::Vertical, 2);
         words.set_valign(Align::Center);
-        words.pack_start(&label(tile.metric.title(), "tile-name"), false, false, 0);
-        words.pack_start(
-            &label(description(tile.metric), "tile-description"),
-            false,
-            false,
-            0,
-        );
-        content.pack_start(&words, true, true, 0);
+        words.set_hexpand(true);
+        words.append(&label(tile.metric.title(), "tile-name"));
+        words.append(&label(description(tile.metric), "tile-description"));
+        content.append(&words);
 
         let enabled_count = tile.fields.iter().filter(|f| f.enabled).count();
         let total_count = tile.fields.len();
@@ -170,15 +188,16 @@ fn tile_list(
         let toggle = gtk::Switch::new();
         toggle.set_valign(Align::Center);
         toggle.set_active(tile.enabled);
-        if let Some(accessible) = toggle.accessible() {
-            accessible.set_name(&format!("Show {}", tile.metric.title()));
-        }
+        toggle.update_property(&[gtk::accessible::Property::Label(&format!(
+            "Show {}",
+            tile.metric.title()
+        ))]);
         let state = Rc::clone(tiles);
         toggle.connect_active_notify(move |toggle| {
             state.borrow_mut()[index].enabled = toggle.is_active()
         });
-        content.pack_end(&toggle, false, false, 0);
-        content.pack_end(&details_btn, false, false, 0);
+        content.append(&details_btn);
+        content.append(&toggle);
 
         let fields_box = FlowBox::new();
         fields_box.set_selection_mode(gtk::SelectionMode::None);
@@ -187,13 +206,11 @@ fn tile_list(
         fields_box.set_column_spacing(10);
         fields_box.set_margin_start(34);
         fields_box.set_margin_bottom(6);
-        fields_box.set_no_show_all(true);
         let is_open = expanded.borrow().contains(&tile.metric);
         fields_box.set_visible(is_open);
 
         for (fi, f) in tile.fields.iter().enumerate() {
             let cb = check(field_label(tile.metric, &f.id), f.enabled);
-            cb.show();
             let state = Rc::clone(tiles);
             let btn_ref = details_btn.clone();
             cb.connect_toggled(move |cb| {
@@ -206,9 +223,9 @@ fn tile_list(
                     btn_ref.set_label(&format!("細項 {on}/{}", t.fields.len()));
                 }
             });
-            fields_box.add(&cb);
+            fields_box.insert(&cb, -1);
         }
-        wrapper.pack_start(&fields_box, false, false, 0);
+        wrapper.append(&fields_box);
 
         let exp_state = Rc::clone(expanded);
         let metric = tile.metric;
@@ -227,11 +244,12 @@ fn tile_list(
         let weak_list = list.downgrade();
         let state = Rc::clone(tiles);
         let exp = Rc::clone(expanded);
-        grip.connect_key_press_event(move |_, event| {
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
             let count = state.borrow().len();
-            let destination = match event.keyval() {
-                gdk::keys::constants::Up => index.checked_sub(1),
-                gdk::keys::constants::Down => (index + 1 < count).then_some(index + 1),
+            let destination = match key {
+                gdk::Key::Up => index.checked_sub(1),
+                gdk::Key::Down => (index + 1 < count).then_some(index + 1),
                 _ => return glib::Propagation::Proceed,
             };
             if let (Some(to), Some(list)) = (destination, weak_list.upgrade()) {
@@ -239,21 +257,21 @@ fn tile_list(
             }
             glib::Propagation::Stop
         });
+        grip.add_controller(keys);
 
         attach_drag(&grip, list, tiles, expanded, index);
-        list.add(&row);
+        list.append(&row);
     }
-    list.show_all();
 }
 
 fn attach_drag(
-    grip: &gtk::EventBox,
+    grip: &GtkBox,
     list: &ListBox,
     tiles: &Rc<RefCell<Vec<Tile>>>,
     expanded: &Rc<RefCell<HashSet<Metric>>>,
     index: usize,
 ) {
-    let gesture = gtk::GestureDrag::new(grip);
+    let gesture = gtk::GestureDrag::new();
     gesture.set_button(1);
     gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
     let origin = Rc::new(std::cell::Cell::new(None));
@@ -262,9 +280,10 @@ fn attach_drag(
     let start = Rc::clone(&origin);
     gesture.connect_drag_begin(move |gesture, x, y| {
         if let (Some(grip), Some(list)) = (weak_grip.upgrade(), weak_list.upgrade()) {
+            grip.grab_focus();
             start.set(
-                grip.translate_coordinates(&list, x.round() as i32, y.round() as i32)
-                    .map(|(_, y)| y),
+                grip.compute_point(&list, &gtk::graphene::Point::new(x as f32, y as f32))
+                    .map(|point| point.y().round() as i32),
             );
             gesture.set_state(gtk::EventSequenceState::Claimed);
         }
@@ -277,11 +296,7 @@ fn attach_drag(
                 .get()
                 .filter(|_| dy.abs() >= 4.)
                 .and_then(|y| insertion_at(&list, y + dy.round() as i32));
-            for row in list
-                .children()
-                .into_iter()
-                .filter_map(|w| w.downcast::<gtk::ListBoxRow>().ok())
-            {
+            for row in rows(&list) {
                 let side = slot
                     .filter(|(target, _)| row.index() as usize == *target)
                     .map(|(_, after)| after);
@@ -315,49 +330,50 @@ fn attach_drag(
             clear_drop(&list);
         }
     });
-    grip.connect_destroy(move |_| {
-        let _ = &gesture;
+    grip.add_controller(gesture);
+
+    // A GtkBox does not take focus on click, so focus the grip on every primary press. The drag
+    // gesture above is the one that claims the sequence; this one must not, or it would deny it.
+    let click = gtk::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_grip = grip.downgrade();
+    click.connect_pressed(move |_, _, _, _| {
+        if let Some(grip) = weak_grip.upgrade() {
+            grip.grab_focus();
+        }
     });
+    grip.add_controller(click);
 }
 
 fn insertion_at(list: &ListBox, y: i32) -> Option<(usize, bool)> {
-    let y = y.clamp(0, list.allocated_height().saturating_sub(1));
+    let y = y.clamp(0, list.height().saturating_sub(1));
     if let Some(row) = list.row_at_y(y) {
-        let (_, row_y) = row.translate_coordinates(list, 0, 0)?;
+        let bounds = row.compute_bounds(list)?;
         return Some((
             row.index() as usize,
-            y >= row_y + row.allocated_height() / 2,
+            y >= bounds.y().round() as i32 + row.height() / 2,
         ));
     }
     if y <= 2 {
         return Some((0, false));
     }
-    let row = list
-        .children()
-        .last()?
-        .clone()
-        .downcast::<gtk::ListBoxRow>()
-        .ok()?;
+    let row = rows(list).pop()?;
     Some((row.index() as usize, true))
 }
 
 fn clear_drop(list: &ListBox) {
-    for row in list
-        .children()
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk::ListBoxRow>().ok())
-    {
+    for row in rows(list) {
         mark_drop(&row, None);
     }
 }
 
-fn mark_drop(row: &gtk::ListBoxRow, after: Option<bool>) {
-    let style = row.style_context();
+fn mark_drop(row: &ListBoxRow, after: Option<bool>) {
     for (class, side) in [("drop-before", false), ("drop-after", true)] {
         if after == Some(side) {
-            style.add_class(class);
+            row.add_css_class(class);
         } else {
-            style.remove_class(class);
+            row.remove_css_class(class);
         }
     }
 }
@@ -381,14 +397,6 @@ fn entry(value: &str) -> Entry {
     entry
 }
 
-fn stylesheet(css: &str) -> Result<CssProvider, String> {
-    let provider = CssProvider::new();
-    provider
-        .load_from_data(css.as_bytes())
-        .map_err(|e| e.to_string())?;
-    Ok(provider)
-}
-
 pub fn open(app: &Application) {
     let (config, error) = match Config::load() {
         Ok(config) => (config, None),
@@ -397,15 +405,15 @@ pub fn open(app: &Application) {
             Some(format!("Could not load settings: {e}")),
         ),
     };
-    let screen = gdk::Screen::default().expect("GTK display");
-    gtk::StyleContext::add_provider_for_screen(
-        &screen,
+    let display = gdk::Display::default().expect("GTK display");
+    gtk::style_context_add_provider_for_display(
+        &display,
         &stylesheet(THEME).expect("built-in CSS"),
         600,
     );
     let custom = stylesheet(&config.css).ok();
     if let Some(provider) = &custom {
-        gtk::StyleContext::add_provider_for_screen(&screen, provider, 800);
+        gtk::style_context_add_provider_for_display(&display, provider, 800);
     }
     let active_css = Rc::new(RefCell::new(custom));
     let overlay = Overlay::new(app, config.clone());
@@ -414,38 +422,42 @@ pub fn open(app: &Application) {
     }
 
     let window = ApplicationWindow::new(app);
-    window.set_title("Vitals Monitor 設定");
+    window.set_title(Some("Vitals Monitor 設定"));
     window.set_widget_name("vitals-monitor-settings");
     window.set_default_size(790, 660);
     let titlebar = gtk::HeaderBar::new();
-    titlebar.set_show_close_button(true);
-    titlebar.style_context().add_class("window-bar");
-    titlebar.set_title(Some("Vitals Monitor"));
+    titlebar.set_show_title_buttons(true);
+    titlebar.add_css_class("window-bar");
+    titlebar.set_title_widget(Some(&Label::new(Some("Vitals Monitor"))));
     window.set_titlebar(Some(&titlebar));
-    window.style_context().add_class("settings");
+    window.add_css_class("settings");
     let root = GtkBox::new(Orientation::Vertical, 0);
-    window.add(&root);
+    window.set_child(Some(&root));
 
     let workspace = GtkBox::new(Orientation::Horizontal, 0);
-    root.pack_start(&workspace, true, true, 0);
+    workspace.set_vexpand(true);
+    root.append(&workspace);
     let sidebar = GtkBox::new(Orientation::Vertical, 16);
-    sidebar.style_context().add_class("sidebar");
+    sidebar.add_css_class("sidebar");
     sidebar.set_width_request(158);
-    workspace.pack_start(&sidebar, false, false, 0);
-    sidebar.pack_start(&label("設定", "nav-heading"), false, false, 0);
+    workspace.append(&sidebar);
+    sidebar.append(&label("設定", "nav-heading"));
     let stack = gtk::Stack::new();
+    stack.set_vexpand(true);
     let navigation = gtk::StackSidebar::new();
     navigation.set_stack(&stack);
-    navigation.style_context().add_class("navigation");
-    sidebar.pack_start(&navigation, false, false, 0);
+    navigation.add_css_class("navigation");
+    navigation.set_vexpand(true);
+    sidebar.append(&navigation);
     let preview = button("預覽面板", "quiet");
     preview.set_sensitive(overlay.is_ok());
 
     let detail = GtkBox::new(Orientation::Vertical, 0);
     detail.set_halign(Align::Center);
+    detail.set_hexpand(true);
     detail.set_width_request(560);
-    detail.pack_start(&stack, true, true, 0);
-    workspace.pack_start(&detail, true, true, 0);
+    detail.append(&stack);
+    workspace.append(&detail);
 
     let layout = page(
         "面板配置",
@@ -453,31 +465,29 @@ pub fn open(app: &Application) {
     );
     let list = ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::None);
-    list.style_context().add_class("tile-list");
+    list.add_css_class("tile-list");
     let tiles = Rc::new(RefCell::new(config.tiles.clone()));
     let expanded = Rc::new(RefCell::new(HashSet::new()));
     tile_list(&list, &tiles, &expanded);
-    layout.pack_start(&list, false, false, 0);
+    layout.append(&list);
     let columns = number(config.columns as i32, 1., 3.);
     let width = number(config.width, 180., 1000.);
     let x = number(config.x, 0., 500.);
     let y = number(config.y, 0., 500.);
-    let corner = ComboBoxText::new();
-    for text in ["左上", "右上", "左下", "右下"] {
-        corner.append_text(text);
-    }
-    corner.set_active(Some(config.corner));
-    layout.pack_start(&label("位置與尺寸", "group-title"), false, false, 0);
+    let corner = DropDown::from_strings(&["左上", "右上", "左下", "右下"]);
+    corner.set_selected(config.corner);
+    layout.append(&label("位置與尺寸", "group-title"));
     let positions = GtkBox::new(Orientation::Horizontal, 12);
+    positions.set_homogeneous(true);
     for (text, spin) in [("欄數", &columns), ("寬度", &width), ("X", &x), ("Y", &y)] {
         let column = GtkBox::new(Orientation::Vertical, 4);
-        column.pack_start(&label(text, "muted"), false, false, 0);
-        column.pack_start(spin, true, true, 0);
-        positions.pack_start(&column, true, true, 0);
+        column.set_hexpand(true);
+        column.append(&label(text, "muted"));
+        column.append(spin);
+        positions.append(&column);
     }
-    layout.pack_start(&positions, false, false, 0);
+    layout.append(&positions);
     field(&layout, "對齊角落", &corner);
-    add_page(&stack, &layout, "layout", "配置");
 
     let style = page(
         "自訂樣式",
@@ -486,23 +496,23 @@ pub fn open(app: &Application) {
     let css = TextView::new();
     css.set_monospace(true);
     css.set_wrap_mode(gtk::WrapMode::WordChar);
-    let buffer = css.buffer().expect("text buffer");
+    let buffer = css.buffer();
     buffer.set_text(&config.css);
-    let editor = ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    let editor = ScrolledWindow::new();
     editor.set_min_content_height(200);
-    editor.add(&css);
+    editor.set_child(Some(&css));
     let frame = Frame::new(None);
-    frame.style_context().add_class("editor");
-    frame.add(&editor);
-    style.pack_start(&frame, true, true, 0);
+    frame.add_css_class("editor");
+    frame.set_child(Some(&editor));
+    frame.set_vexpand(true);
+    style.append(&frame);
     let example = button("插入範例", "quiet");
     example.set_halign(Align::Start);
-    style.pack_start(&example, false, false, 0);
+    style.append(&example);
     let example_buffer = buffer.clone();
     example.connect_clicked(move |_| {
         example_buffer.insert_at_cursor(".hud { background-color: rgba(12, 17, 25, 0.85); }\n.hud .metric-value { color: #f1f5fa; }\n.hud .chart { color: #62dda6; }\n");
     });
-    add_page(&stack, &style, "style", "樣式");
 
     let sources = page(
         "顯示與資料來源",
@@ -511,23 +521,25 @@ pub fn open(app: &Application) {
     let enabled = gtk::Switch::new();
     enabled.set_active(config.overlay);
     enabled.set_valign(Align::Center);
-    if let Some(accessible) = enabled.accessible() {
-        accessible.set_name("啟用面板");
-    }
+    enabled.update_property(&[gtk::accessible::Property::Label("啟用面板")]);
     let master = GtkBox::new(Orientation::Horizontal, 10);
-    master.style_context().add_class("master");
-    master.pack_start(&label("啟用遊戲內面板", "field-title"), true, true, 0);
-    master.pack_end(&enabled, false, false, 0);
-    layout.pack_end(&master, false, false, 0);
+    master.add_css_class("master");
+    let master_title = label("啟用遊戲內面板", "field-title");
+    master_title.set_hexpand(true);
+    master.append(&master_title);
+    master.append(&enabled);
+    layout.append(&master);
+    add_page(&stack, &layout, "layout", "配置");
+    add_page(&stack, &style, "style", "樣式");
     let auto = check("僅在目標遊戲運行時顯示", config.auto_show);
     let hide = check("滑鼠移入時隱藏並允許點擊穿透", config.hover_hide);
     let behavior = GtkBox::new(Orientation::Vertical, 10);
-    behavior.style_context().add_class("settings-group");
+    behavior.add_css_class("settings-group");
     for control in [&auto, &hide] {
-        behavior.pack_start(control, false, false, 0);
+        behavior.append(control);
     }
-    sources.pack_start(&behavior, false, false, 0);
-    sources.pack_start(&label("資料來源", "group-title"), false, false, 0);
+    sources.append(&behavior);
+    sources.append(&label("資料來源", "group-title"));
     let target = entry(&config.target);
     let timing = entry(&config.timing_path);
     let gnumon = entry(&config.gnumon);
@@ -538,31 +550,32 @@ pub fn open(app: &Application) {
         "FPS 依序顯示原生與輸出幀率。沒有 GNUMON 資料時，輸出幀率由 NGX 日誌估算。",
         "muted",
     );
-    note.set_line_wrap(true);
-    sources.pack_start(&note, false, false, 0);
+    note.set_wrap(true);
+    sources.append(&note);
     add_page(&stack, &sources, "sources", "來源");
 
     let footer = GtkBox::new(Orientation::Horizontal, 10);
-    footer.style_context().add_class("footer");
+    footer.add_css_class("footer");
     let status = label(
         &error.unwrap_or_else(|| overlay.as_ref().err().copied().unwrap_or("").to_string()),
         "muted",
     );
     status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    footer.pack_start(&status, true, true, 0);
+    status.set_hexpand(true);
+    footer.append(&status);
     let save = button("套用變更", "primary");
-    footer.pack_end(&save, false, false, 0);
-    footer.pack_end(&preview, false, false, 0);
+    footer.append(&preview);
+    footer.append(&save);
     let quit = button("結束 Vitals Monitor", "quiet");
-    sidebar.pack_end(&quit, false, false, 0);
-    root.pack_end(&footer, false, false, 0);
+    sidebar.append(&quit);
+    root.append(&footer);
 
     let keep_running = Rc::new(std::cell::Cell::new(config.overlay && overlay.is_ok()));
     let can_hide = Rc::clone(&keep_running);
     let close_app = app.downgrade();
-    window.connect_delete_event(move |window, _| {
+    window.connect_close_request(move |window| {
         if can_hide.get() {
-            window.hide();
+            window.set_visible(false);
             glib::Propagation::Stop
         } else {
             if let Some(app) = close_app.upgrade() {
@@ -584,14 +597,13 @@ pub fn open(app: &Application) {
         width: width.value_as_int(),
         x: x.value_as_int(),
         y: y.value_as_int(),
-        corner: corner.active().unwrap_or(0),
+        corner: corner.selected().min(3),
         hover_hide: hide.is_active(),
         overlay: enabled.is_active(),
         auto_show: auto.is_active(),
         auto_detect: false,
         css: buffer
             .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .unwrap_or_default()
             .to_string(),
         target: target.text().trim().to_string(),
         timing_path: timing.text().trim().to_string(),
@@ -602,9 +614,9 @@ pub fn open(app: &Application) {
     let preview_on = Rc::new(std::cell::Cell::new(false));
     let style = Rc::new(move |provider: CssProvider| {
         if let Some(old) = active_css.borrow_mut().replace(provider.clone()) {
-            gtk::StyleContext::remove_provider_for_screen(&screen, &old);
+            gtk::style_context_remove_provider_for_display(&display, &old);
         }
-        gtk::StyleContext::add_provider_for_screen(&screen, &provider, 800);
+        gtk::style_context_add_provider_for_display(&display, &provider, 800);
     });
     if let Ok(hud) = &overlay {
         let hud = Rc::clone(hud);
@@ -697,14 +709,14 @@ pub fn open(app: &Application) {
         });
         status.set_tooltip_text(None);
     });
-    window.show_all();
+    window.present();
 }
 
 fn add_page(stack: &gtk::Stack, page: &GtkBox, name: &str, title: &str) {
-    let scroll = ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+    let scroll = ScrolledWindow::new();
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-    scroll.add(page);
-    stack.add_titled(&scroll, name, title);
+    scroll.set_child(Some(page));
+    stack.add_titled(&scroll, Some(name), title);
 }
 
 #[cfg(test)]

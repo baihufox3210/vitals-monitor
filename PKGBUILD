@@ -6,7 +6,7 @@ pkgdesc='Wayland game performance overlay with a DMS dashboard'
 arch=('x86_64')
 url='https://github.com/baihufox3210/vitals-monitor'
 license=('MIT')
-depends=('gtk3' 'gtk-layer-shell' 'systemd')
+depends=('gtk4' 'gtk4-layer-shell' 'systemd')
 makedepends=('git' 'rust' 'pkgconf')
 optdepends=('nvidia-utils: NVIDIA GPU and VRAM metrics'
             'dms-shell: DMS dashboard integration')

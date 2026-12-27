@@ -15,7 +15,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install build dependencies
-        run: pacman -Syu --noconfirm --needed git nodejs rust pkgconf gtk3 gtk-layer-shell
+        run: pacman -Syu --noconfirm --needed git nodejs rust pkgconf gtk4 gtk4-layer-shell
 
       - name: Check out tagged source
         uses: actions/checkout@v4

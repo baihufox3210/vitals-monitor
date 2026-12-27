@@ -6,10 +6,11 @@ use crate::{
     system::System,
 };
 use gtk::{
-    Application, DrawingArea, Grid, Label, Orientation, Window, WindowType,
-    glib::{self, ControlFlow, translate::ToGlibPtr},
+    Application, DrawingArea, Grid, Label, Orientation, Window,
+    glib::{self, ControlFlow},
     prelude::*,
 };
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -17,49 +18,6 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-
-#[link(name = "gtk-layer-shell")]
-unsafe extern "C" {
-    fn gtk_layer_is_supported() -> libc::c_int;
-    fn gtk_layer_init_for_window(window: *mut gtk::ffi::GtkWindow);
-    fn gtk_layer_set_layer(window: *mut gtk::ffi::GtkWindow, layer: libc::c_int);
-    fn gtk_layer_set_anchor(
-        window: *mut gtk::ffi::GtkWindow,
-        edge: libc::c_int,
-        anchor: libc::c_int,
-    );
-    fn gtk_layer_set_margin(
-        window: *mut gtk::ffi::GtkWindow,
-        edge: libc::c_int,
-        margin: libc::c_int,
-    );
-    fn gtk_layer_set_exclusive_zone(window: *mut gtk::ffi::GtkWindow, zone: libc::c_int);
-}
-
-type KeyboardSetter = unsafe extern "C" fn(*mut gtk::ffi::GtkWindow, libc::c_int);
-
-/// `gtk_layer_set_keyboard_mode` (0.6+) replaced the deprecated boolean call. Resolving both at
-/// runtime keeps the binary loadable against either gtk-layer-shell release.
-fn keyboard_setter() -> Option<KeyboardSetter> {
-    [
-        c"gtk_layer_set_keyboard_mode",
-        c"gtk_layer_set_keyboard_interactivity",
-    ]
-    .into_iter()
-    .find_map(|name| {
-        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-        (!symbol.is_null())
-            .then(|| unsafe { std::mem::transmute::<*mut libc::c_void, KeyboardSetter>(symbol) })
-    })
-}
-
-/// The HUD never takes keyboard focus, whatever the compositor's default for layer surfaces.
-fn disable_keyboard(window: *mut gtk::ffi::GtkWindow) {
-    if let Some(set) = keyboard_setter() {
-        // Both take an int-sized value where 0 means no keyboard (KEYBOARD_MODE_NONE / FALSE).
-        unsafe { set(window, 0) };
-    }
-}
 
 type History = Rc<RefCell<VecDeque<(Instant, f64, f64)>>>;
 const SPAN: Duration = Duration::from_secs(30);
@@ -116,29 +74,36 @@ pub struct Overlay {
 impl Overlay {
     pub fn new(app: &Application, config: Config) -> Result<Rc<RefCell<Self>>, &'static str> {
         // The protocol places this surface above fullscreen windows without taking keyboard focus.
-        if unsafe { gtk_layer_is_supported() } == 0 {
+        if !gtk4_layer_shell::is_supported() {
             return Err("The HUD needs a Wayland compositor with layer-shell support.");
         }
-        let window = Window::new(WindowType::Toplevel);
+        let window = Window::new();
         window.set_application(Some(app));
-        window.set_title("Vitals Monitor overlay");
-        window.set_accept_focus(false);
-        window.set_app_paintable(true);
-        if let Some(visual) = gtk::prelude::WidgetExt::screen(&window).and_then(|s| s.rgba_visual())
-        {
-            window.set_visual(Some(&visual));
-        }
-        window.style_context().add_class("hud-surface");
-        unsafe {
-            let ptr = window.to_glib_none().0;
-            gtk_layer_init_for_window(ptr);
-            gtk_layer_set_layer(ptr, 3);
-            gtk_layer_set_exclusive_zone(ptr, 0);
-        }
-        disable_keyboard(window.to_glib_none().0);
+        window.set_title(Some("Vitals Monitor overlay"));
+        window.set_decorated(false);
+        window.set_focusable(false);
+        window.add_css_class("hud-surface");
+        window.init_layer_shell();
+        window.set_layer(Layer::Overlay);
+        window.set_exclusive_zone(0);
+        // The HUD never takes keyboard focus, whatever the compositor's default for layer surfaces.
+        window.set_keyboard_mode(KeyboardMode::None);
         let content = gtk::Box::new(Orientation::Vertical, 0);
-        content.style_context().add_class("hud");
-        window.add(&content);
+        content.add_css_class("hud");
+        // At zero opacity the body renders nothing, so GTK would skip the buffer commit and the
+        // previous frame (and its input region) would stay on screen. A fully transparent
+        // drawing area underneath always produces a render node, so every change is committed.
+        let transparent_base = DrawingArea::new();
+        transparent_base.set_draw_func(|_, cr, _, _| {
+            cr.set_source_rgba(0., 0., 0., 0.);
+            let _ = cr.paint();
+        });
+        let surface_root = gtk::Overlay::new();
+        surface_root.set_child(Some(&transparent_base));
+        surface_root.add_overlay(&content);
+        // The body alone determines the window size.
+        surface_root.set_measure_overlay(&content, true);
+        window.set_child(Some(&surface_root));
         let hover = Hover::attach(&window, &content, config.hover_hide);
         let overlay = Rc::new(RefCell::new(Self {
             window,
@@ -242,8 +207,7 @@ impl Overlay {
     /// never reaches this lifecycle.
     fn show(&mut self, this: &Rc<RefCell<Self>>) {
         if !self.window.is_visible() {
-            // `rebuild` already showed the content; avoid re-showing widgets `sample` hides.
-            self.window.show();
+            self.window.present();
         }
         if self.sampler.is_none() {
             self.sample();
@@ -266,7 +230,7 @@ impl Overlay {
         if !self.window.is_visible() && self.sampler.is_none() {
             return;
         }
-        self.window.hide();
+        self.window.set_visible(false);
         if let Some(timer) = self.sampler.take() {
             timer.remove();
         }
@@ -283,7 +247,7 @@ impl Overlay {
     }
 
     fn rebuild(&mut self) {
-        for child in self.content.children() {
+        while let Some(child) = self.content.first_child() {
             self.content.remove(&child);
         }
         self.labels.clear();
@@ -292,18 +256,19 @@ impl Overlay {
         self.content.set_width_request(self.config.width);
         let right = self.config.corner % 2 == 1;
         let bottom = self.config.corner >= 2;
-        unsafe {
-            let ptr = self.window.to_glib_none().0;
-            // Anchor only the two perpendicular corner edges so the SHM surface matches the HUD size.
-            gtk_layer_set_anchor(ptr, 0, i32::from(!right));
-            gtk_layer_set_anchor(ptr, 1, i32::from(right));
-            gtk_layer_set_anchor(ptr, 2, i32::from(!bottom));
-            gtk_layer_set_anchor(ptr, 3, i32::from(bottom));
-            gtk_layer_set_margin(ptr, 0, if right { 0 } else { self.config.x });
-            gtk_layer_set_margin(ptr, 1, if right { self.config.x } else { 0 });
-            gtk_layer_set_margin(ptr, 2, if bottom { 0 } else { self.config.y });
-            gtk_layer_set_margin(ptr, 3, if bottom { self.config.y } else { 0 });
-        }
+        // Anchor only the two perpendicular corner edges so the SHM surface matches the HUD size.
+        self.window.set_anchor(Edge::Left, !right);
+        self.window.set_anchor(Edge::Right, right);
+        self.window.set_anchor(Edge::Top, !bottom);
+        self.window.set_anchor(Edge::Bottom, bottom);
+        self.window
+            .set_margin(Edge::Left, if right { 0 } else { self.config.x });
+        self.window
+            .set_margin(Edge::Right, if right { self.config.x } else { 0 });
+        self.window
+            .set_margin(Edge::Top, if bottom { 0 } else { self.config.y });
+        self.window
+            .set_margin(Edge::Bottom, if bottom { self.config.y } else { 0 });
         self.content.set_halign(if right {
             gtk::Align::End
         } else {
@@ -315,19 +280,16 @@ impl Overlay {
             gtk::Align::Start
         });
         let header = gtk::Box::new(Orientation::Horizontal, 0);
-        header.style_context().add_class("header");
-        header.pack_start(
-            &hud_label("●  SYSTEM MONITOR", "header-title", 0.),
-            false,
-            false,
-            0,
-        );
-        header.pack_end(&hud_label("LIVE  1s", "header-status", 1.), true, true, 0);
-        self.content.pack_start(&header, false, false, 0);
+        header.add_css_class("header");
+        header.append(&hud_label("●  SYSTEM MONITOR", "header-title", 0.));
+        let status = hud_label("LIVE  1s", "header-status", 1.);
+        status.set_hexpand(true);
+        header.append(&status);
+        self.content.append(&header);
         let grid = Grid::new();
         grid.set_column_spacing(if self.config.columns == 1 { 0 } else { 8 });
         grid.set_column_homogeneous(true);
-        self.content.pack_start(&grid, false, false, 0);
+        self.content.append(&grid);
         self.frame_caption = None;
         self.frame_waiting = None;
         let columns = self.config.columns as i32;
@@ -343,12 +305,11 @@ impl Overlay {
                 0.,
             );
             if !frame {
-                name.style_context()
-                    .add_class(if tile.metric == Metric::Fps {
-                        "gpu"
-                    } else {
-                        tile.metric.class()
-                    });
+                name.add_css_class(if tile.metric == Metric::Fps {
+                    "gpu"
+                } else {
+                    tile.metric.class()
+                });
             }
             let value = hud_label(
                 if tile.metric == Metric::Fps {
@@ -363,9 +324,10 @@ impl Overlay {
                 value.set_ellipsize(gtk::pango::EllipsizeMode::End);
             }
             let row = gtk::Box::new(Orientation::Horizontal, 0);
-            row.pack_start(&name, false, false, 0);
+            row.append(&name);
             if !frame || tile.wants_field("avg") {
-                row.pack_end(&value, true, true, 0);
+                value.set_hexpand(true);
+                row.append(&value);
                 self.labels.insert(tile.metric, value);
             }
             if frame {
@@ -373,16 +335,16 @@ impl Overlay {
                 let show_p95 = tile.wants_field("p95");
                 let show_peak = tile.wants_field("peak");
                 let panel = gtk::Box::new(Orientation::Vertical, 5);
-                panel.style_context().add_class("frame-history");
-                panel.pack_start(&row, false, false, 0);
+                panel.add_css_class("frame-history");
+                panel.append(&row);
                 if show_graph {
                     let frame_overlay = gtk::Overlay::new();
                     let graph = chart(Rc::clone(&self.history));
-                    frame_overlay.add(&graph);
+                    frame_overlay.set_child(Some(&graph));
                     let waiting = hud_label("WAITING FOR FRAME DATA", "frame-waiting", 0.5);
                     frame_overlay.add_overlay(&waiting);
-                    frame_overlay.set_overlay_pass_through(&waiting, true);
-                    panel.pack_start(&frame_overlay, false, false, 0);
+                    waiting.set_can_target(false);
+                    panel.append(&frame_overlay);
                     self.graph = Some(graph);
                     self.frame_waiting = Some(waiting);
                 } else {
@@ -392,31 +354,31 @@ impl Overlay {
                     let captions = gtk::Box::new(Orientation::Horizontal, 0);
                     let scale = if show_graph {
                         let l = hud_label("30s   0–40 ms", "frame-caption", 0.);
-                        captions.pack_start(&l, false, false, 0);
+                        captions.append(&l);
                         Some(l)
                     } else {
                         None
                     };
                     let peak = if show_p95 || show_peak {
                         let l = hud_label("PEAK  --", "frame-caption", 1.);
-                        captions.pack_end(&l, true, true, 0);
+                        l.set_hexpand(true);
+                        captions.append(&l);
                         Some(l)
                     } else {
                         None
                     };
-                    panel.pack_start(&captions, false, false, 0);
+                    panel.append(&captions);
                     self.frame_caption = Some((scale, peak));
                 }
                 grid.attach(&panel, i % columns, i / columns, 1, 1);
             } else {
-                row.style_context().add_class("metric");
-                row.style_context().add_class(tile.metric.class());
+                row.add_css_class("metric");
+                row.add_css_class(tile.metric.class());
                 grid.attach(&row, i % columns, i / columns, 1, 1);
             }
         }
-        self.window.resize(1, 1);
-        self.content.show_all();
-        // The new body gets its region from the next size-allocate, in the same commit as its
+        self.window.set_default_size(1, 1);
+        // The new body gets its region from the next layout pass, in the same commit as its
         // first buffer; whatever was known about the pointer belonged to the old one.
         self.hover.reset();
     }
@@ -616,7 +578,7 @@ impl Overlay {
 fn hud_label(text: &str, class: &str, align: f32) -> Label {
     let label = Label::new(Some(text));
     label.set_xalign(align);
-    label.style_context().add_class(class);
+    label.add_css_class(class);
     label
 }
 
@@ -634,26 +596,23 @@ fn set(label: &Label, value: &str) {
 fn chart(history: History) -> DrawingArea {
     let graph = DrawingArea::new();
     graph.set_height_request(35);
-    graph.style_context().add_class("chart");
-    graph.style_context().add_class("frame-grid");
+    graph.add_css_class("chart");
+    graph.add_css_class("frame-grid");
     graph.set_tooltip_text(Some(
         "Last 30 seconds. Bright: sampled spikes. Dim: rolling average. Measured at NGX Evaluate.",
     ));
-    graph.connect_draw(move |area, cr| {
-        let w = f64::from(area.allocated_width());
-        let h = f64::from(area.allocated_height());
-        let foreground = area.style_context().color(gtk::StateFlags::NORMAL);
-        let color = |alpha| {
+    graph.set_draw_func(move |area, cr, width, height| {
+        let (w, h) = (f64::from(width), f64::from(height));
+        let foreground = area.color();
+        let color = |alpha: f64| {
             cr.set_source_rgba(
-                foreground.red(),
-                foreground.green(),
-                foreground.blue(),
-                alpha * foreground.alpha(),
+                f64::from(foreground.red()),
+                f64::from(foreground.green()),
+                f64::from(foreground.blue()),
+                alpha * f64::from(foreground.alpha()),
             )
         };
-        let style = area.style_context();
-        gtk::render_background(&style, cr, 0., 0., w, h);
-        gtk::render_frame(&style, cr, 0., 0., w, h);
+        // GTK 4 paints the widget's CSS background and border itself, before this callback.
         let history = history.borrow();
         let max = chart_scale(&history);
         for (peak, alpha) in [(false, 0.32), (true, 1.)] {
@@ -670,7 +629,6 @@ fn chart(history: History) -> DrawingArea {
             }
             let _ = cr.stroke();
         }
-        glib::Propagation::Proceed
     });
     graph
 }
@@ -715,18 +673,5 @@ mod tests {
         assert!(!hover_allowed(true, false, false), "preference off");
         assert!(!hover_allowed(true, true, true), "preview");
         assert!(!hover_allowed(false, false, true), "hidden");
-    }
-
-    #[test]
-    fn keyboard_interactivity_can_be_disabled() {
-        // The test binary does not reference layer-shell, so load it as the real binary would.
-        let library = unsafe {
-            libc::dlopen(
-                c"libgtk-layer-shell.so.0".as_ptr(),
-                libc::RTLD_NOW | libc::RTLD_GLOBAL,
-            )
-        };
-        assert!(!library.is_null(), "gtk-layer-shell is a build dependency");
-        assert!(super::keyboard_setter().is_some());
     }
 }

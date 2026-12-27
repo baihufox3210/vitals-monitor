@@ -5,6 +5,8 @@
   font-size: 13px;
 }
 headerbar.window-bar { background-image: none; background-color: #f5f4f1; color: #242420; border: 0; box-shadow: none; padding: 4px 12px; }
+headerbar.window-bar windowcontrols button { color: #242420; background-image: none; box-shadow: none; text-shadow: none; }
+headerbar.window-bar windowcontrols button:hover { background-color: #e7e5e0; }
 .settings label { color: #242420; }
 .settings .muted, .settings .tile-description, .settings .nav-heading { color: #5f5e57; }
 .settings .nav-heading { font-size: 11px; font-weight: bold; margin: 3px 10px 0; }
@@ -27,7 +29,7 @@ headerbar.window-bar { background-image: none; background-color: #f5f4f1; color:
 .settings .tile-name, .settings .field-title { font-weight: bold; }
 .settings .tile-description { font-size: 11px; }
 .settings .settings-group, .settings .master { padding: 11px 13px; }
-.settings .grip, .settings .quiet, .settings entry, .settings spinbutton, .settings combobox button {
+.settings .grip, .settings .quiet, .settings entry, .settings spinbutton, .settings dropdown button {
   background-image: none;
   background-color: #fffefa;
   color: #292822;
@@ -65,7 +67,7 @@ headerbar.window-bar { background-image: none; background-color: #f5f4f1; color:
   box-shadow: none;
 }
 
-.hud-surface {
+window.hud-surface {
   background: transparent;
 }
 

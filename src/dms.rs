@@ -1,6 +1,8 @@
 use crate::{config::Config, overlay::Overlay};
 use gtk::{
-    Application, CssProvider, StyleContext, gdk, gio, glib::translate::ToGlibPtr, prelude::*,
+    Application, CssParserError, CssProvider, gdk, gio,
+    glib::{self, translate::ToGlibPtr},
+    prelude::*,
 };
 use std::{cell::RefCell, collections::VecDeque, ffi::CString, process::Command, rc::Rc};
 
@@ -88,23 +90,26 @@ struct Session {
     applied: Config,
     /// The custom provider and the text it was built from.
     style: Option<(CssProvider, String)>,
-    screen: gdk::Screen,
+    display: gdk::Display,
     previews: Previews,
+    /// Keeps the service alive while the HUD window is unmapped.
+    _hold: gio::ApplicationHoldGuard,
 }
 
 impl Session {
     fn new(app: &Application) -> Result<Self, String> {
-        let screen = gdk::Screen::default().ok_or("無法連線到 Wayland 桌面")?;
+        let display = gdk::Display::default().ok_or("無法連線到 Wayland 桌面")?;
         let base = provider(include_str!("theme.css"))?;
-        StyleContext::add_provider_for_screen(&screen, &base, 600);
+        gtk::style_context_add_provider_for_display(&display, &base, 600);
         let applied = Config::load().map_err(|e| e.to_string())?;
         let hud = Overlay::new(app, applied.clone()).map_err(str::to_string)?;
         let mut session = Self {
             hud,
             applied,
             style: None,
-            screen,
+            display,
             previews: Previews::default(),
+            _hold: app.hold(),
         };
         if let Ok(css) = provider(&session.applied.css) {
             session.set_style(css, &session.applied.css.clone());
@@ -118,9 +123,9 @@ impl Session {
             return;
         }
         if let Some((old, _)) = self.style.replace((provider.clone(), text.to_owned())) {
-            StyleContext::remove_provider_for_screen(&self.screen, &old);
+            gtk::style_context_remove_provider_for_display(&self.display, &old);
         }
-        StyleContext::add_provider_for_screen(&self.screen, &provider, 800);
+        gtk::style_context_add_provider_for_display(&self.display, &provider, 800);
     }
     /// Arguments after the operation: `apply JSON`, `preview JSON [TOKEN]`, `stop-preview [TOKEN]`.
     fn update(&mut self, operation: &str, args: &[Option<&str>]) -> Result<(), String> {
@@ -167,11 +172,31 @@ impl Session {
     }
 }
 
-fn provider(text: &str) -> Result<CssProvider, String> {
+/// Parses a stylesheet. GTK 4 reports syntax problems through the `parsing-error` signal instead
+/// of a return value, so the first error is collected and turned back into an `Err`. Parser
+/// warnings (a different error domain) do not reject the stylesheet.
+pub fn stylesheet(text: &str) -> Result<CssProvider, String> {
     let css = CssProvider::new();
-    css.load_from_data(text.as_bytes())
-        .map_err(|e| format!("CSS 語法有誤：{e}"))?;
-    Ok(css)
+    let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = Rc::clone(&errors);
+    css.connect_parsing_error(move |_, section, error| {
+        if error.kind::<CssParserError>().is_some() {
+            let start = section.start_location();
+            sink.borrow_mut().push(format!(
+                "{}:{}: {}",
+                start.lines() + 1,
+                start.line_chars() + 1,
+                error.message()
+            ));
+        }
+    });
+    css.load_from_string(text);
+    let first = errors.borrow().first().cloned();
+    first.map_or(Ok(css), Err)
+}
+
+fn provider(text: &str) -> Result<CssProvider, String> {
+    stylesheet(text).map_err(|e| format!("CSS 語法有誤：{e}"))
 }
 
 pub fn read_config() -> i32 {
@@ -254,11 +279,11 @@ pub fn run(args: &[String]) -> i32 {
                     );
                 }
             }
-            return 1;
+            return glib::ExitCode::FAILURE;
         }
-        0
+        glib::ExitCode::SUCCESS
     });
-    app.run_with_args(args).value()
+    i32::from(app.run_with_args(args).get())
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@
 //!   pointer, so the HUD reappears under it until the next motion hides it again. Showing is the
 //!   safe failure direction.
 
-use gtk::{Widget, Window, cairo, gdk, glib, prelude::*};
+use gtk::{Widget, Window, cairo, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -169,6 +169,8 @@ pub struct Hover {
     /// What was last handed to GDK for the current `wl_surface`.
     published: Cell<Option<(Option<Rect>, bool)>>,
     timer: RefCell<Option<glib::SourceId>>,
+    /// The frame-clock layout handler of the current mapping.
+    layout: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
 }
 
 impl Hover {
@@ -180,55 +182,78 @@ impl Hover {
             bounds: Cell::new(None),
             published: Cell::new(None),
             timer: RefCell::default(),
+            layout: RefCell::default(),
         });
-        window.add_events(gdk::EventMask::ENTER_NOTIFY_MASK);
+        // The motion controller reports the pointer entering the surface; the body is the only
+        // input region, so an `enter` means the pointer is over it.
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&hover);
-        window.connect_enter_notify_event(move |_, event| {
-            if let Some(hover) = weak.upgrade()
-                && is_pointer_arrival(event)
-            {
+        motion.connect_enter(move |_, _, _| {
+            if let Some(hover) = weak.upgrade() {
                 hover.update(Machine::enter);
             }
-            glib::Propagation::Proceed
         });
+        window.add_controller(motion);
+        // GTK 4 has no size-allocate signal. The frame clock's layout phase runs after the window
+        // has allocated every child, so the region and the new buffer share the frame's commit.
         let weak = Rc::downgrade(&hover);
-        let weak_window = window.downgrade();
-        body.as_ref().connect_size_allocate(move |body, _| {
-            if let (Some(hover), Some(window)) = (weak.upgrade(), weak_window.upgrade()) {
-                // Size-allocate runs in the layout phase, so the region and the new buffer share
-                // the frame's commit.
-                let bounds = body
-                    .translate_coordinates(&window, 0, 0)
-                    .map(|(x, y)| (x, y, body.allocated_width(), body.allocated_height()));
-                hover.bounds.set(bounds);
-                hover.publish(true);
+        window.connect_map(move |window| {
+            let Some(hover) = weak.upgrade() else {
+                return;
+            };
+            // GTK may reuse the wl_surface across hide/remap, but the compositor-side state is
+            // renegotiated on map, so forget what was published earlier.
+            hover.published.set(None);
+            hover.update(|m| m.set_mapped(true));
+            // Exactly one layout handler per map: it is disconnected again on unmap.
+            hover.disconnect_layout();
+            if let Some(clock) = window.surface().map(|s| s.frame_clock()) {
+                let weak = Rc::downgrade(&hover);
+                let id = clock.connect_layout(move |_| {
+                    if let Some(hover) = weak.upgrade() {
+                        hover.measure();
+                        hover.publish(true);
+                    }
+                });
+                *hover.layout.borrow_mut() = Some((clock, id));
             }
-        });
-        // The window's own handler runs after its class handler has resized the GDK surface and
-        // allocated every child, so this is the last word before the frame commits.
-        let weak = Rc::downgrade(&hover);
-        window.connect_size_allocate(move |_, _| {
-            if let Some(hover) = weak.upgrade() {
-                hover.publish(true);
-            }
-        });
-        let weak = Rc::downgrade(&hover);
-        window.connect_map(move |_| {
-            if let Some(hover) = weak.upgrade() {
-                // GTK creates a new wl_surface for every map, so nothing published earlier holds.
-                hover.published.set(None);
-                hover.update(|m| m.set_mapped(true));
-                hover.publish(false);
-            }
+            hover.measure();
+            hover.publish(false);
         });
         let weak = Rc::downgrade(&hover);
         window.connect_unmap(move |_| {
             if let Some(hover) = weak.upgrade() {
+                hover.disconnect_layout();
                 hover.update(|m| m.set_mapped(false));
                 hover.published.set(None);
             }
         });
         hover
+    }
+
+    fn disconnect_layout(&self) {
+        if let Some((clock, id)) = self.layout.borrow_mut().take() {
+            clock.disconnect(id);
+        }
+    }
+
+    /// Captures the body allocation in surface coordinates.
+    fn measure(&self) {
+        let (Some(window), Some(body)) = (self.window.upgrade(), self.body.upgrade()) else {
+            return;
+        };
+        let bounds = body.compute_bounds(&window).map(|rect| {
+            let (x, y) = (rect.x().floor() as i32, rect.y().floor() as i32);
+            (
+                x,
+                y,
+                (rect.x() + rect.width()).ceil() as i32 - x,
+                (rect.y() + rect.height()).ceil() as i32 - y,
+            )
+        });
+        self.bounds
+            .set(bounds.filter(|&(_, _, w, h)| w > 0 && h > 0));
     }
 
     pub fn set_enabled(self: &Rc<Self>, enabled: bool) {
@@ -271,7 +296,7 @@ impl Hover {
         let (Some(window), Some(body)) = (self.window.upgrade(), self.body.upgrade()) else {
             return;
         };
-        let Some(surface) = window.window() else {
+        let Some(surface) = window.surface() else {
             return;
         };
         let target = self.machine.get().phase().surface();
@@ -282,15 +307,14 @@ impl Hover {
         if !changed && !layout {
             return;
         }
-        // Non-interactive phases also set pass-through, a separate flag that survives reshaping.
-        surface.set_pass_through(!target.input);
+        // An empty input region makes the surface click-through.
         let shape = match region {
             Some((x, y, w, h)) => {
                 cairo::Region::create_rectangle(&cairo::RectangleInt::new(x, y, w, h))
             }
             None => cairo::Region::create(),
         };
-        surface.input_shape_combine_region(&shape, 0, 0);
+        surface.set_input_region(Some(&shape));
         if changed {
             body.set_opacity(if target.opaque { 1. } else { 0. });
             if !layout {
@@ -307,16 +331,6 @@ impl Drop for Hover {
             timer.remove();
         }
     }
-}
-
-fn is_pointer_arrival(event: &gdk::EventCrossing) -> bool {
-    event.detail() != gdk::NotifyType::Inferior
-        && !matches!(
-            event.mode(),
-            gdk::CrossingMode::GtkGrab
-                | gdk::CrossingMode::GtkUngrab
-                | gdk::CrossingMode::StateChanged
-        )
 }
 
 #[cfg(test)]

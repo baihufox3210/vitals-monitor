@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/baihufox3210/vitals-monitor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/baihufox3210/vitals-monitor/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://www.rust-lang.org/"><img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white"></a>
-  <a href="#requirements"><img alt="GTK 3" src="https://img.shields.io/badge/GTK-3-4A86CF?logo=gtk&logoColor=white"></a>
+  <a href="#requirements"><img alt="GTK 4" src="https://img.shields.io/badge/GTK-4-4A86CF?logo=gtk&logoColor=white"></a>
   <a href="#requirements"><img alt="Wayland layer-shell" src="https://img.shields.io/badge/Wayland-layer--shell-FFBC00?logo=wayland&logoColor=black"></a>
   <a href="#requirements"><img alt="DMS 2.1+" src="https://img.shields.io/badge/DMS-2.1%2B-7B61FF"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green.svg"></a>
@@ -29,8 +29,8 @@ Frame metrics depend on available NGX logs or GNUMON capture data. NVIDIA metric
 ## Requirements
 
 - Linux with a Wayland compositor that supports `wlr-layer-shell` (tested on niri)
-- GTK 3 and `gtk-layer-shell` (installed automatically as package dependencies on Arch)
-- A current stable Rust toolchain and GTK development headers if building from source
+- GTK 4 (4.14 or newer) and `gtk4-layer-shell` (installed automatically as package dependencies on Arch)
+- A current stable Rust toolchain and GTK 4 / `gtk4-layer-shell` development headers if building from source
 - NVIDIA GPU + driver for the NVML metrics (other metrics work without it)
 - DMS 2.1+ for the dashboard tab
 
@@ -62,7 +62,7 @@ To build the development version instead, clone this repository and run `makepkg
 
 ### Manual install
 
-Install Rust and the GTK development dependencies first. For example: `sudo pacman -S gtk3 gtk-layer-shell` on Arch, `sudo dnf install gtk3-devel gtk-layer-shell-devel` on Fedora, or `sudo apt install libgtk-3-dev libgtk-layer-shell-dev` on Ubuntu / Debian.
+Install Rust and the GTK development dependencies first. For example: `sudo pacman -S gtk4 gtk4-layer-shell` on Arch, `sudo dnf install gtk4-devel gtk4-layer-shell-devel` on Fedora, or `sudo apt install libgtk-4-dev libgtk4-layer-shell-dev` on Debian 13 and newer or Ubuntu 26.04 and newer. Ubuntu 24.04 does not package `libgtk4-layer-shell-dev`: install `libgtk-4-dev`, `libwayland-dev`, `wayland-protocols`, `meson` and `ninja-build`, then build [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell) 1.3.0 from source with `meson setup build --prefix=/usr/local --libdir=lib -Ddocs=false -Dexamples=false -Dtests=false -Dintrospection=false -Dvapi=false && sudo ninja -C build install && sudo ldconfig` (the CI workflow does the same).
 
 ```bash
 git clone https://github.com/baihufox3210/vitals-monitor
