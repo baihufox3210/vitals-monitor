@@ -32,6 +32,8 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -444,8 +446,8 @@ impl Session {
         }
     }
 
-    fn finish(self) -> RecordingSummary {
-        let duration_ms = self.started.elapsed().as_millis() as u64;
+    fn finish(&self, elapsed: Duration) -> RecordingSummary {
+        let duration_ms = elapsed.as_millis() as u64;
         let mut error = self.failed.clone();
         if let Err(e) = self.file.sync_all() {
             error.get_or_insert_with(|| e.to_string());
@@ -467,7 +469,7 @@ impl Session {
             error,
             truncated: self.truncated,
             csv_path: lossy(&self.csv_path),
-            summary_path: None,
+            summary_path: Some(lossy(&summary_file)),
             summary_error: None,
             game: self.opts.game.clone(),
             pid: self.opts.pid,
@@ -493,11 +495,52 @@ impl Session {
                 reported_peak_ms_max: self.reported_peak_max,
             },
         };
-        match write_summary(&summary_file, &summary) {
-            Ok(()) => summary.summary_path = Some(lossy(&summary_file)),
-            Err(e) => summary.summary_error = Some(e.to_string()),
+        if let Err(e) = write_summary(&summary_file, &summary) {
+            summary.status = "error";
+            summary.summary_path = None;
+            summary.summary_error = Some(e.to_string());
         }
         summary
+    }
+}
+
+/// A detached session, with at most one writer per HUD. Readers never take a lock
+/// held during I/O. On normal shutdown wait for the in-flight rename before exiting.
+pub struct Finalization {
+    result: Arc<OnceLock<RecordingSummary>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Finalization {
+    fn start(session: Session) -> Self {
+        let elapsed = session.started.elapsed();
+        let result = Arc::new(OnceLock::new());
+        let session = Arc::new(session);
+        let writer = Arc::clone(&session);
+        let output = Arc::clone(&result);
+        let worker = thread::Builder::new()
+            .name("vitals-summary".into())
+            .spawn(move || {
+                output.get_or_init(|| writer.finish(elapsed));
+            })
+            .ok();
+        if worker.is_none() {
+            // A thread allocation failure must not discard the user's session.
+            result.get_or_init(|| session.finish(elapsed));
+        }
+        Self { result, worker }
+    }
+
+    pub fn summary(&self) -> Option<&RecordingSummary> {
+        self.result.get()
+    }
+}
+
+impl Drop for Finalization {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -577,31 +620,32 @@ impl Recorder {
         self.session.as_mut().map_or(0, |s| s.frame_times(ms))
     }
 
-    /// Finish the active session and return its summary (also persisted next to the CSV).
-    pub fn finish(&mut self) -> Result<RecordingSummary, RecordingError> {
-        Ok(self
-            .session
-            .take()
-            .ok_or(RecordingError::NotActive)?
-            .finish())
+    pub fn finish_async(&mut self) -> Option<Finalization> {
+        self.session.take().map(Finalization::start)
+    }
+
+    #[cfg(test)]
+    fn finish(&mut self) -> Result<RecordingSummary, RecordingError> {
+        let session = self.session.take().ok_or(RecordingError::NotActive)?;
+        Ok(session.finish(session.started.elapsed()))
     }
 
     /// Call when the selected/detected game changes (`None` = no game). If the active session
-    /// was started with a `game_key` that differs, it is finished and its summary returned.
-    pub fn game_changed(&mut self, current: Option<&str>) -> Option<RecordingSummary> {
+    /// was started with a `game_key` that differs, hand it off for background finalization.
+    pub fn game_changed(&mut self, current: Option<&str>) -> Option<Finalization> {
         let differs = self
             .session
             .as_ref()
             .and_then(|s| s.opts.game_key.as_deref())
             .is_some_and(|key| Some(key) != current);
-        if differs { self.finish().ok() } else { None }
+        if differs { self.finish_async() } else { None }
     }
 }
 
 impl Drop for Recorder {
     fn drop(&mut self) {
         if let Some(s) = self.session.take() {
-            let _ = s.finish();
+            let _ = s.finish(s.started.elapsed());
         }
     }
 }
@@ -729,22 +773,7 @@ fn summary_path_for(csv: &Path) -> PathBuf {
 
 fn write_summary(path: &Path, summary: &RecordingSummary) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(summary).map_err(io::Error::other)?;
-    let temp = path.with_extension("json.tmp");
-    let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    crate::config::write_atomic(path, &bytes)
 }
 
 #[cfg(test)]
@@ -1036,9 +1065,12 @@ mod tests {
         .unwrap();
         assert!(r.game_changed(Some("app:1")).is_none());
         assert!(r.is_active());
-        let s = r.game_changed(Some("app:2")).unwrap();
+        let mut task = r.game_changed(Some("app:2")).unwrap();
         assert!(!r.is_active());
-        assert!(s.summary_path.is_some());
+        if let Some(worker) = task.worker.take() {
+            worker.join().unwrap();
+        }
+        assert!(task.summary().unwrap().summary_path.is_some());
         assert!(r.game_changed(None).is_none());
 
         r.start(RecordingOptions {
@@ -1100,5 +1132,62 @@ mod tests {
             sessions_dir_from(None, Some("/h".into())),
             PathBuf::from("/h/.local/state/vitals-monitor/sessions")
         );
+    }
+
+    #[test]
+    fn p95_same_frames() {
+        let d = Dir::new();
+        fs::create_dir_all(&d.0).unwrap();
+        let p = d.0.join("timing");
+        let mut rows = String::new();
+        for i in 1..=19 {
+            writeln!(rows, "{i} {} 10 - - 0", i * 10).unwrap();
+        }
+        writeln!(rows, "20 290 100 - - 0").unwrap();
+        fs::write(&p, rows).unwrap();
+        let hud = crate::frames::FrameTail::default()
+            .sample(&p)
+            .unwrap()
+            .p95_ms
+            .unwrap();
+        let mut hist = Hist::new();
+        for _ in 1..=19 {
+            hist.add(10.0);
+        }
+        hist.add(100.0);
+        let recorded = hist.quantile(0.95).unwrap();
+        assert!(
+            (recorded - hud).abs() <= hud * 0.021,
+            "HUD {hud} ms vs recording {recorded} ms"
+        );
+    }
+
+    #[test]
+    fn finalizer_drains_on_shutdown_and_reports_persistence_failures() {
+        let dir = Dir::new();
+        let mut r = Recorder::new();
+        let csv = r.start(dir.opts()).unwrap();
+        let path = summary_path_for(&csv);
+        let task = r.finish_async().unwrap();
+        assert!(!r.is_active());
+        assert!(r.finish_async().is_none());
+        drop(task);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["summary_path"], lossy(&path));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let csv = r.start(dir.opts()).unwrap();
+        fs::create_dir(summary_path_for(&csv)).unwrap();
+        let mut task = r.finish_async().unwrap();
+        if let Some(worker) = task.worker.take() {
+            worker.join().unwrap();
+        }
+        let failed = task.summary().unwrap();
+        assert_eq!(failed.status, "error");
+        assert!(failed.summary_path.is_none() && failed.summary_error.is_some());
+        assert!(csv.is_file());
     }
 }

@@ -14,23 +14,20 @@
 //! Matching: a nonzero Steam App ID match wins over an executable basename match
 //! (case-insensitive). Both keys are unique across the store, so matching is deterministic.
 
-use crate::config::{Config, Tile};
+use crate::config::{self, Config, MAX_FILE_BYTES, Tile};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
     ffi::OsString,
     fmt::{self, Debug},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io,
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Mutex,
 };
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -39,7 +36,6 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_EXE_CHARS: usize = 255;
 const MAX_PATH_CHARS: usize = 4096;
 const MAX_TILES: usize = 64;
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum ProfileError {
@@ -193,11 +189,7 @@ impl Profile {
         c.hover_hide = s.hover_hide;
         c.timing_path = s.timing_path.clone();
         c.gnumon = s.gnumon.clone();
-        // timing_path is always serialized, so parse never triggers the Steam library scan.
-        serde_json::to_vec(&c)
-            .ok()
-            .and_then(|raw| Config::parse(&raw).ok())
-            .unwrap_or(c)
+        c.normalized()
     }
 }
 
@@ -311,8 +303,6 @@ fn file_stamp(path: &Path) -> Result<Option<Stamp>> {
         Err(e) => Err(e.into()),
     }
 }
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl ProfileStore {
     /// Open the store at the default XDG path and load it.
@@ -486,16 +476,14 @@ fn flock_exclusive(f: &File) -> io::Result<()> {
 }
 
 fn read_store(path: &Path) -> Result<Vec<Profile>> {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let raw = match config::read_document(path) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Err(ProfileError::Corrupt(e.to_string()));
+        }
         Err(e) => return Err(e.into()),
     };
-    let mut raw = Vec::new();
-    Read::take(&mut file, MAX_FILE_BYTES + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_FILE_BYTES {
-        return Err(ProfileError::Corrupt("file too large".into()));
-    }
     let parsed: StoreFile =
         serde_json::from_slice(&raw).map_err(|e| ProfileError::Corrupt(e.to_string()))?;
     if parsed.version > FORMAT_VERSION {
@@ -536,31 +524,10 @@ fn write_atomic(path: &Path, list: &[Profile]) -> Result<()> {
         profiles: list,
     })
     .map_err(|e| ProfileError::Invalid(e.to_string()))?;
-    let temp = path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        fs::rename(&temp, path)?;
-        if let Some(dir) = path.parent()
-            && let Ok(d) = File::open(dir)
-        {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ProfileError::Invalid("profiles exceed 4 MiB".into()));
     }
-    result.map_err(Into::into)
+    config::write_atomic(path, &bytes).map_err(Into::into)
 }
 
 const USAGE: &str = "\
@@ -688,7 +655,12 @@ fn parse_selector(sel: &str) -> std::result::Result<(u32, String), CliError> {
 mod tests {
     use super::*;
     use crate::config::Metric;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct Dir(PathBuf);
     impl Dir {
@@ -1046,5 +1018,24 @@ mod tests {
         let p = named("rt", 3, "rt.exe");
         let back: Profile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn oversized_profiles_preserve_the_previous_readable_store() {
+        let dir = Dir::new();
+        let p = dir.file();
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut config = cfg();
+        config.timing_path = "遊".repeat(4000);
+        config.gnumon = "戲".repeat(4000);
+        let items = (1..=180)
+            .map(|i| Profile::from_config(&i.to_string(), i, "", &config).unwrap())
+            .collect::<Vec<_>>();
+        write_atomic(&p, &items[..1]).unwrap();
+        assert!(matches!(
+            write_atomic(&p, &items),
+            Err(ProfileError::Invalid(_))
+        ));
+        assert_eq!(read_store(&p).unwrap(), items[..1]);
     }
 }

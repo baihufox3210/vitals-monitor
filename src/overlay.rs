@@ -4,7 +4,7 @@ use crate::{
     gnumon::{self, Gnumon},
     hover::Hover,
     profiles::ProfileStore,
-    recording::{OutputSource, Recorder, RecordingOptions, RecordingSummary, Sample},
+    recording::{Finalization, OutputSource, Recorder, RecordingOptions, Sample},
     status::{
         self, Detection, GnumonState, NgxState, Origin, Process, ProfileState, RecordingReport,
         Source, Status,
@@ -12,7 +12,7 @@ use crate::{
     system::System,
 };
 use gtk::{
-    Application, DrawingArea, Grid, Label, Orientation, Window,
+    Application, DrawingArea, Grid, Label, Orientation, Window, gio,
     glib::{self, ControlFlow},
     prelude::*,
 };
@@ -22,6 +22,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::Path,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -55,6 +56,42 @@ impl Layout {
     }
 }
 
+/// Only detection inputs cross the worker boundary. Never copy the stylesheet
+/// or the entire tile layout into a periodic job.
+#[derive(PartialEq, Eq)]
+enum Search {
+    Auto(Vec<String>),
+    Named(String),
+}
+
+impl Search {
+    fn from_config(config: &Config) -> Self {
+        if config.auto_detect {
+            Self::Auto(
+                config
+                    .blacklist
+                    .iter()
+                    .filter(|e| e.enabled && !e.name.is_empty())
+                    .map(|e| e.name.clone())
+                    .collect(),
+            )
+        } else {
+            Self::Named(config.target.clone())
+        }
+    }
+
+    fn run(&self, probe: &mut GameProbe) -> Option<Game> {
+        let pid = match self {
+            Self::Auto(names) => {
+                probe.find_any(&names.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            Self::Named(name) => probe.find(name),
+        }?;
+        // exec can change the basename and Steam ID without changing PID/start time.
+        probe.identify(pid)
+    }
+}
+
 pub struct Overlay {
     window: Window,
     content: gtk::Box,
@@ -65,7 +102,10 @@ pub struct Overlay {
     history: History,
     tail: FrameTail,
     gnumon: Gnumon,
+    search: Arc<Search>,
     probe: GameProbe,
+    scanning: bool,
+    scan_epoch: u64,
     system: System,
     /// The settings as saved or previewed, with no profile applied. Detection, the enable flags
     /// and previews read this one.
@@ -73,14 +113,14 @@ pub struct Overlay {
     /// What the HUD shows: `base` with the matching game profile applied.
     config: Config,
     pid: Option<u32>,
-    /// The tracked process, identified when its PID changes.
+    /// The tracked process and most recently observed executable.
     game: Option<Game>,
     profiles: Option<ProfileStore>,
     profile: ProfileState,
     /// When the profile store may be opened again after it failed to open.
     profiles_retry: Option<Instant>,
     recorder: Recorder,
-    last_recording: Option<RecordingSummary>,
+    last_recording: Option<Finalization>,
     last_system: Option<Instant>,
     preview: bool,
     sampler: Option<glib::SourceId>,
@@ -135,7 +175,10 @@ impl Overlay {
             history: Rc::default(),
             tail: FrameTail::default(),
             gnumon: Gnumon::default(),
+            search: Arc::new(Search::from_config(&config)),
             probe: GameProbe::default(),
+            scanning: false,
+            scan_epoch: 0,
             system: System::default(),
             base: config.clone(),
             config,
@@ -155,6 +198,16 @@ impl Overlay {
             origin: status::Frames::default(),
         }));
 
+        // GTK windows and handlers can outlive the main loop. Explicitly drain
+        // writes before process exit, even when the HUD is currently unmapped.
+        let shutdown_hud = Rc::downgrade(&overlay);
+        app.connect_shutdown(move |_| {
+            if let Some(hud) = shutdown_hud.upgrade() {
+                let mut hud = hud.borrow_mut();
+                drop(hud.last_recording.take());
+                drop(std::mem::take(&mut hud.recorder));
+            }
+        });
         let weak = Rc::downgrade(&overlay);
         glib::timeout_add_local(Duration::from_secs(2), move || {
             let Some(overlay) = weak.upgrade() else {
@@ -170,13 +223,19 @@ impl Overlay {
     pub fn configure(this: &Rc<RefCell<Self>>, config: Config) {
         {
             let mut hud = this.borrow_mut();
-            if hud.base.target != config.target {
-                // Looked up again by the refresh below; a recording of the same process goes on.
-                hud.pid = None;
-                hud.game = None;
-                hud.reset_tail();
+            hud.scan_epoch = hud.scan_epoch.wrapping_add(1);
+            let search = Search::from_config(&config);
+            let changed = *hud.search != search;
+            if changed {
+                hud.search = Arc::new(search);
             }
             hud.base = config;
+            if hud.recorder.is_active() && !hud.preview {
+                // Resuming a recording must validate the selected game before its next row.
+                hud.detect_now();
+            } else if changed {
+                hud.track(None);
+            }
             hud.reapply();
         }
         Self::refresh(this);
@@ -205,7 +264,10 @@ impl Overlay {
             if hud.preview {
                 return Err("預覽中無法錄製，請先關閉預覽".into());
             }
-            hud.track(true);
+            if hud.saving() {
+                return Err("正在儲存上次錄製，請稍後再試".into());
+            }
+            hud.detect_now();
             let Some(game) = hud.game.clone() else {
                 return Err("找不到遊戲程序，無法開始錄製。請先啟動遊戲。".into());
             };
@@ -231,11 +293,11 @@ impl Overlay {
         Ok(this.borrow().record_status())
     }
 
-    /// Ends the recording, if there is one, and reports it as the last one. Stopping twice is fine.
+    /// Stop collecting immediately. The report exposes saving until the summary is durable.
     pub fn record_stop(this: &Rc<RefCell<Self>>) -> RecordingReport {
         {
             let mut hud = this.borrow_mut();
-            if let Ok(summary) = hud.recorder.finish() {
+            if let Some(summary) = hud.recorder.finish_async() {
                 hud.finished(summary);
             }
         }
@@ -243,15 +305,27 @@ impl Overlay {
         this.borrow().record_status()
     }
 
+    fn saving(&self) -> bool {
+        self.last_recording
+            .as_ref()
+            .is_some_and(|task| task.summary().is_none())
+    }
+
     pub fn record_status(&self) -> RecordingReport {
+        let last = self
+            .last_recording
+            .as_ref()
+            .and_then(Finalization::summary)
+            .cloned();
         RecordingReport {
             active: self.recorder.is_active(),
+            saving: self.last_recording.is_some() && last.is_none(),
             current: self.recorder.status(),
-            last: self.last_recording.clone(),
+            last,
         }
     }
 
-    fn finished(&mut self, summary: RecordingSummary) {
+    fn finished(&mut self, summary: Finalization) {
         self.tail.collect_raw(false);
         self.last_recording = Some(summary);
     }
@@ -343,42 +417,33 @@ impl Overlay {
         }
     }
 
-    /// Finds the game (looking even when the HUD is off, if `force` or a recording needs it), keeps
-    /// its identity, ends a recording of a process that is gone, and follows profile changes.
-    fn track(&mut self, force: bool) {
-        let detect = force || self.base.overlay || self.preview || self.recorder.is_active();
-        let pid = if !detect {
-            None
-        } else if self.base.auto_detect {
-            let blacklist: Vec<&str> = self
-                .base
-                .blacklist
-                .iter()
-                .filter(|e| e.enabled && !e.name.is_empty())
-                .map(|e| e.name.as_str())
-                .collect();
-            self.probe.find_any(&blacklist)
-        } else {
-            self.probe.find(&self.base.target)
-        };
-        let game = match (pid, &self.game) {
-            (Some(pid), Some(known)) if known.pid() == pid && self.probe.still(known) => {
-                Some(known.clone())
-            }
-            (Some(pid), _) => self.probe.identify(pid),
-            (None, _) => None,
-        };
-        let key = game.as_ref().map(Game::key);
-        let moved = self.game.as_ref().map(Game::key) != key;
-        // A recording belongs to one process: it ends when that process is lost or replaced.
+    fn detecting(&self) -> bool {
+        self.base.overlay || self.preview || self.recorder.is_active()
+    }
+
+    /// User-initiated recording needs an immediate answer even with the HUD off.
+    fn detect_now(&mut self) {
+        self.scan_epoch = self.scan_epoch.wrapping_add(1);
+        let game = self.search.run(&mut self.probe);
+        self.track(game);
+    }
+
+    fn track(&mut self, game: Option<Game>) {
+        let moved = self.game != game;
+        // A preview can have observed a game change already, so compare the session
+        // key even on the first unchanged scan after a preview.
         if !self.preview
-            && let Some(summary) = self.recorder.game_changed(key.as_deref())
+            && self.recorder.is_active()
+            && let Some(summary) = self
+                .recorder
+                .game_changed(game.as_ref().map(Game::key).as_deref())
         {
             self.finished(summary);
         }
         self.pid = game.as_ref().map(Game::pid);
         self.game = game;
         if moved {
+            self.system.game_changed();
             self.reset_tail();
             self.gnumon.stop();
             self.origin = status::Frames::default();
@@ -481,16 +546,50 @@ impl Overlay {
 
     fn refresh(this: &Rc<RefCell<Self>>) {
         let mut hud = this.borrow_mut();
-        hud.track(false);
+        if !hud.detecting() {
+            hud.track(None);
+        } else if !hud.scanning {
+            hud.scanning = true;
+            let epoch = hud.scan_epoch;
+            let mut probe = hud.probe.for_background_scan();
+            let search = Arc::clone(&hud.search);
+            let weak = Rc::downgrade(this);
+            let task = gio::spawn_blocking(move || {
+                let game = search.run(&mut probe);
+                (probe, game)
+            });
+            glib::spawn_future_local(async move {
+                let reply = task.await;
+                let Some(this) = weak.upgrade() else { return };
+                let mut hud = this.borrow_mut();
+                hud.scanning = false;
+                if hud.scan_epoch != epoch {
+                    // Settings changed or a newer synchronous lookup won. Coalesce
+                    // all intervening refreshes into one lookup of the current target.
+                    drop(hud);
+                    Self::refresh(&this);
+                } else if hud.detecting()
+                    && let Ok((probe, game)) = reply
+                {
+                    hud.probe = probe;
+                    hud.track(game);
+                    hud.present_if_needed(&this);
+                }
+            });
+        }
+        hud.present_if_needed(this);
+    }
+
+    fn present_if_needed(&mut self, this: &Rc<RefCell<Self>>) {
         let visible =
-            hud.preview || (hud.base.overlay && (!hud.base.auto_show || hud.pid.is_some()));
+            self.preview || (self.base.overlay && (!self.base.auto_show || self.pid.is_some()));
         // Sets the input mode before the surface maps.
-        let hover = hover_allowed(visible, hud.preview, hud.config.hover_hide);
-        hud.hover.set_enabled(hover);
+        let hover = hover_allowed(visible, self.preview, self.config.hover_hide);
+        self.hover.set_enabled(hover);
         if visible {
-            hud.show(this);
+            self.show(this);
         } else {
-            hud.hide(this);
+            self.hide(this);
         }
     }
 
@@ -743,7 +842,7 @@ impl Overlay {
         self.recorder.frame_times(self.tail.new_frame_times());
         let sample = recording_sample(self.pid, frames, capture);
         if self.recorder.sample(&sample).is_err()
-            && let Ok(summary) = self.recorder.finish()
+            && let Some(summary) = self.recorder.finish_async()
         {
             // The write failed: the partial file is kept and reported as the last recording.
             self.finished(summary);
@@ -901,23 +1000,15 @@ impl Overlay {
                 if let Some((_, Some(peak))) = &self.frame_caption {
                     let want_p95 = self.config.wants_field(Metric::FrameTime, "p95");
                     let want_peak = self.config.wants_field(Metric::FrameTime, "peak");
-                    let caption = match frames {
-                        None => match (want_p95, want_peak) {
-                            (true, false) => "P95  --".into(),
-                            (false, true) | (true, true) => "PEAK  --".into(),
-                            (false, false) => String::new(),
-                        },
-                        Some(f) => match (want_p95, want_peak, f.p95_ms) {
-                            (true, true, Some(p95)) => {
-                                format!("P95 {:.1}  PEAK {:.1} ms", p95, f.peak_ms)
-                            }
-                            (true, true, None) | (false, true, _) => {
-                                format!("PEAK  {:.2} ms", f.peak_ms)
-                            }
-                            (true, false, Some(p95)) => format!("P95  {p95:.2} ms"),
-                            (true, false, None) => "P95  --".into(),
-                            (false, false, _) => String::new(),
-                        },
+                    let p95 = frames.and_then(|f| f.p95_ms);
+                    let high = frames.and_then(|f| f.peak_ms);
+                    let caption = match (want_p95, want_peak, p95, high) {
+                        (true, true, Some(p), Some(h)) => format!("P95 {p:.1}  PEAK {h:.1} ms"),
+                        (_, true, _, Some(h)) => format!("PEAK  {h:.2} ms"),
+                        (true, _, Some(p), _) => format!("P95  {p:.2} ms"),
+                        (_, true, _, _) => "PEAK  --".into(),
+                        (true, _, _, _) => "P95  --".into(),
+                        _ => String::new(),
                     };
                     set(peak, &caption);
                 }
@@ -958,7 +1049,7 @@ fn recording_sample(pid: Option<u32>, frames: Option<Frames>, capture: Option<f6
         output_source,
         reported_mean_ms: frames.map(|f| f.average_ms),
         reported_p95_ms: frames.and_then(|f| f.p95_ms),
-        reported_peak_ms: frames.map(|f| f.peak_ms),
+        reported_peak_ms: frames.and_then(|f| f.peak_ms),
         preview: false,
     }
 }
@@ -1078,7 +1169,7 @@ mod tests {
             render: 60.,
             generated: Some(120.),
             average_ms: 16.6,
-            peak_ms: 30.,
+            peak_ms: Some(30.),
             p95_ms: Some(20.),
             ..Frames::default()
         };

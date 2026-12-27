@@ -181,6 +181,15 @@ impl Session {
                 };
                 self.set_style(css, text);
                 Overlay::set_preview(&self.hud, preview, config);
+                // Only the new tile patch protocol expects a reply. Send back the merged
+                // layout so subsequent edits start from what was actually saved.
+                if !preview && patch.get("tiles").is_some_and(serde_json::Value::is_object) {
+                    return serde_json::to_string(
+                        &serde_json::json!({"tiles": &self.applied.tiles}),
+                    )
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+                }
             }
             "stop-preview" => {
                 // Dash sends this on every unload and visibility change, also after a preview
@@ -249,7 +258,14 @@ fn provider(text: &str) -> Result<CssProvider, String> {
 
 /// What a client may rely on. Clients that see no list assume the original protocol, in which every
 /// request carries the complete settings.
-const CAPABILITIES: &[&str] = &["patch", "status", "gpu", "profiles", "recording"];
+const CAPABILITIES: &[&str] = &[
+    "patch",
+    "tile_patch",
+    "status",
+    "gpu",
+    "profiles",
+    "recording",
+];
 
 pub fn read_config() -> i32 {
     let document = Config::load().and_then(|config| {
@@ -285,19 +301,43 @@ fn active_only(args: &[String]) -> bool {
 const STOPPED: &str = r#"{"version":1,"service":"stopped","rows":[]}"#;
 
 /// What the recording commands print when the service is not running: nothing is recording.
-const NOT_RECORDING: &str = r#"{"active":false,"current":null,"last":null}"#;
+const NOT_RECORDING: &str = r#"{"active":false,"saving":false,"current":null,"last":null}"#;
+
+/// Query the actual state, rather than interpreting all nonzero `is-active`
+/// exit codes (including bus failures) as a successful stop.
+fn service_ready(query: bool) -> Result<bool, String> {
+    let mut command = Command::new("systemctl");
+    command.arg("--user");
+    if query {
+        command.args(["show", "--property=ActiveState", "--value"]);
+    } else {
+        command.arg("start");
+    }
+    let output = command
+        .arg("vitals-monitor-overlay.service")
+        .output()
+        .map_err(|e| format!("無法執行 systemctl：{e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "systemctl ({})：{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    if !query {
+        return Ok(true);
+    }
+    match String::from_utf8_lossy(&output.stdout).trim() {
+        "active" | "reloading" => Ok(true),
+        "inactive" | "failed" => Ok(false),
+        state => Err(format!("無法確認面板服務狀態（{state}），請稍後再試。")),
+    }
+}
 
 pub fn control(args: &[String]) -> i32 {
-    let active_only = active_only(args);
-    let mut command = Command::new("systemctl");
-    command.args([
-        "--user",
-        if active_only { "is-active" } else { "start" },
-        "vitals-monitor-overlay.service",
-    ]);
-    match command.output() {
-        Ok(output) if output.status.success() => run(args),
-        _ if active_only => {
+    match service_ready(active_only(args)) {
+        Ok(true) => run(args),
+        Ok(false) => {
             match args.get(2).map(String::as_str) {
                 Some("status") => println!("{STOPPED}"),
                 Some("record-status" | "record-stop") => println!("{NOT_RECORDING}"),
@@ -305,12 +345,8 @@ pub fn control(args: &[String]) -> i32 {
             }
             0
         }
-        Ok(output) => {
-            eprintln!("{}", String::from_utf8_lossy(&output.stderr).trim());
-            1
-        }
-        Err(e) => {
-            eprintln!("無法啟用 Vitals Monitor：{e}");
+        Err(error) => {
+            eprintln!("{error}");
             1
         }
     }
@@ -321,6 +357,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("io.github.vitalsmonitor.Overlay"),
         gio::ApplicationFlags::HANDLES_COMMAND_LINE,
     );
+    app.connect_startup(crate::graceful_shutdown);
     let state = RefCell::new(None::<Session>);
     app.connect_command_line(move |app, line| {
         let args = line.arguments();
@@ -330,6 +367,9 @@ pub fn run(args: &[String]) -> i32 {
         };
         let result = (|| {
             let mut state = state.borrow_mut();
+            if state.is_none() && argument(1) == Some("control") {
+                return Err("面板服務未回應，請確認服務狀態後重試。".into());
+            }
             if state.is_none() {
                 *state = Some(Session::new(app)?);
             }

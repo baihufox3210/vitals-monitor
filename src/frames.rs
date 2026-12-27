@@ -2,21 +2,23 @@ use std::{
     collections::VecDeque,
     fmt::Write as _,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::{self, Read},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant, SystemTime},
 };
 
 const TAIL: u64 = 16 * 1024;
 const MAX_READ: u64 = 128 * 1024;
+// A game may truncate and refill its file between polls without changing the inode.
+const OVERLAP: usize = 128;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Frames {
     pub render: f64,
     pub generated: Option<f64>,
     pub average_ms: f64,
-    pub peak_ms: f64,
+    pub peak_ms: Option<f64>,
     pub batch_peak_ms: Option<f64>,
     pub p50_ms: Option<f64>,
     pub p95_ms: Option<f64>,
@@ -44,7 +46,7 @@ struct SecondSummary {
     average_ms: f64,
     p50_ms: Option<f64>,
     p95_ms: Option<f64>,
-    peak_ms: f64,
+    peak_ms: Option<f64>,
     sr_ms: Option<f64>,
     fg_ms: Option<f64>,
     fg_factor: Option<u8>,
@@ -54,9 +56,7 @@ struct SecondSummary {
 pub struct FrameTail {
     file: Option<File>,
     id: (u64, u64),
-    offset: u64,
-    partial: Vec<u8>,
-    discard: bool,
+    cursor: TailCursor,
     samples: VecDeque<FrameSample>,
     saw_frame_row: bool,
     summary: Option<SecondSummary>,
@@ -64,6 +64,7 @@ pub struct FrameTail {
     out_res: Option<(u32, u32)>,
     bytes: Vec<u8>,
     scratch: Vec<f64>,
+    cached: Option<Frames>,
     health: TailHealth,
     /// Whether rows read from now on are also kept as raw values for a recording.
     collect: bool,
@@ -72,6 +73,76 @@ pub struct FrameTail {
     collect_since: Option<SystemTime>,
     /// Raw frame times (ms) first read by the latest `sample`; empty unless `collect` is on.
     fresh: Vec<f64>,
+}
+
+#[derive(Default)]
+struct TailCursor {
+    /// A previously empty file may receive a full batch; an unopened file has no cursor yet.
+    offset: Option<u64>,
+    /// Bytes immediately preceding the cursor, checked even on equal-size rewrites.
+    marker: Vec<u8>,
+    /// An unfinished row is reread from disk when there is more input.
+    partial: usize,
+    discard: bool,
+}
+
+enum Batch {
+    Unchanged,
+    Appended(usize),
+    Restarted(usize),
+}
+
+impl TailCursor {
+    fn advance(&mut self, len: u64, bytes: &[u8]) {
+        self.offset = Some(len);
+        self.marker.clear();
+        self.marker
+            .extend_from_slice(&bytes[bytes.len().saturating_sub(OVERLAP)..]);
+        self.partial = 0;
+    }
+
+    /// Skip stale history, including a partial line that might finish after collection starts.
+    fn skip(&mut self, file: &File, len: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
+        let start = len.saturating_sub(OVERLAP as u64);
+        bytes.resize((len - start) as usize, 0);
+        file.read_exact_at(bytes, start)?;
+        self.advance(len, bytes);
+        self.discard = bytes.last().is_some_and(|&b| b != b'\n');
+        Ok(())
+    }
+
+    /// Read the overlap and new data together, bounded by the size we observed. A concurrent
+    /// truncation can cause a short read; positional IO leaves the cursor intact on failure.
+    fn load(&mut self, file: &File, len: u64, bytes: &mut Vec<u8>) -> io::Result<Batch> {
+        if let Some(offset) = self.offset
+            && let Some(added) = len.checked_sub(offset)
+            && added <= MAX_READ
+        {
+            let overlap = if added == 0 {
+                self.marker.len()
+            } else {
+                self.marker.len().max(self.partial)
+            };
+            bytes.resize(overlap + added as usize, 0);
+            file.read_exact_at(bytes, offset - overlap as u64)?;
+            if bytes[..overlap].ends_with(&self.marker) {
+                if added == 0 {
+                    return Ok(Batch::Unchanged);
+                }
+                let first = overlap - self.partial;
+                self.advance(len, bytes);
+                return Ok(Batch::Appended(first));
+            }
+        }
+        // Seek to the last TAIL bytes. The preceding byte tells us whether the first line
+        // starts exactly at the cut, so we don't discard a complete frame at that boundary.
+        let start = len.saturating_sub(TAIL + 1);
+        bytes.resize((len - start) as usize, 0);
+        file.read_exact_at(bytes, start)?;
+        self.advance(len, bytes);
+        self.discard = len > TAIL && bytes[0] != b'\n';
+        Ok(Batch::Restarted(usize::from(len > TAIL)))
+    }
 }
 
 /// The most raw frame times one `sample` keeps; a read is at most `MAX_READ` bytes, so this is
@@ -175,7 +246,6 @@ fn parse_second(line: &str) -> Option<SecondSummary> {
 
     let render = fps.or_else(|| dt_avg.map(|avg| 1000. / avg))?;
     let average_ms = dt_avg.unwrap_or(1000. / render);
-    let peak_ms = dt_max.unwrap_or(average_ms).max(average_ms);
     let generated = generated_factor.map(|n| render * (1. + f64::from(n)));
     Some(SecondSummary {
         render,
@@ -183,7 +253,7 @@ fn parse_second(line: &str) -> Option<SecondSummary> {
         average_ms,
         p50_ms: dt_p50,
         p95_ms: dt_p95,
-        peak_ms,
+        peak_ms: dt_max,
         sr_ms: sr_avg,
         fg_ms: fg_avg,
         fg_factor: generated_factor.map(|n| n + 1),
@@ -199,6 +269,25 @@ impl FrameTail {
     /// file that was already there when it was first opened, are history and never reported;
     /// call `sample` first so rows that arrived before the recording are consumed unkept.
     pub fn collect_raw(&mut self, on: bool) {
+        if on
+            && !self.collect
+            && let Some(file) = self.file.as_ref()
+        {
+            // A write may have landed since the warm-up read. Mark the actual EOF now, and
+            // exclude any incomplete row whose first byte predates the recording.
+            if file
+                .metadata()
+                .and_then(|m| self.cursor.skip(file, m.len(), &mut self.bytes))
+                .is_err()
+            {
+                // Treat the next sight of this file as history if no boundary could be read.
+                self.file = None;
+            }
+            // Recorded FPS and fallback statistics must not inherit the warm-up window (which
+            // may contain preview data). Keep resolution metadata because it is logged only once.
+            self.clear_measurements();
+            self.health = TailHealth::default();
+        }
         self.collect = on;
         self.collect_since = (on && self.file.is_none()).then(SystemTime::now);
         self.fresh.clear();
@@ -217,11 +306,6 @@ impl FrameTail {
         self.health.fault = Fault::NoData;
         let frames = self.read(path);
         self.health.ok = frames.is_some();
-        if frames
-            .is_some_and(|sample| self.health.last_ok.is_none() || sample.batch_peak_ms.is_some())
-        {
-            self.health.last_ok = Some(Instant::now());
-        }
         frames
     }
 
@@ -230,8 +314,21 @@ impl FrameTail {
         None
     }
 
+    fn clear_measurements(&mut self) {
+        self.samples.clear();
+        self.saw_frame_row = false;
+        self.summary = None;
+        self.cached = None;
+    }
+
+    fn clear_window(&mut self) {
+        self.clear_measurements();
+        self.sr_res = None;
+        self.out_res = None;
+    }
+
     fn read(&mut self, path: &Path) -> Option<Frames> {
-        let meta = match fs::metadata(path) {
+        let mut meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return self.fail(Fault::Missing);
@@ -243,23 +340,20 @@ impl FrameTail {
         }
         let id = (meta.dev(), meta.ino());
         let mut keep = self.collect;
-        if self.file.is_none()
-            || self.id != id
-            || meta.len() < self.offset
-            || meta.len().saturating_sub(self.offset) > MAX_READ
-        {
+        if self.file.is_none() || self.id != id {
             // The path can be replaced after the initial check. Opening it non-blocking keeps
             // a FIFO from stalling the HUD before we can inspect the opened descriptor.
-            let Ok(mut file) = File::options()
+            let Ok(file) = File::options()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(path)
             else {
                 return self.fail(Fault::Unreadable);
             };
-            if !file.metadata().is_ok_and(|m| m.is_file()) {
-                return self.fail(Fault::Unreadable);
-            }
+            meta = match file.metadata() {
+                Ok(m) if m.is_file() => m,
+                _ => return self.fail(Fault::Unreadable),
+            };
             // A file followed before is read from where it was left, so what comes now is new. The
             // first look at an existing file is history, unless it was created after collection
             // began (a filesystem without creation times counts it as history).
@@ -269,18 +363,8 @@ impl FrameTail {
                     .zip(meta.created().ok())
                     .is_some_and(|(since, created)| created >= since);
             self.collect_since = None;
-            self.offset = meta.len().saturating_sub(TAIL);
-            if file.seek(SeekFrom::Start(self.offset)).is_err() {
-                return self.fail(Fault::Unreadable);
-            }
-            self.discard = self.offset > 0;
-            self.samples.clear();
-            self.saw_frame_row = false;
-            self.summary = None;
-            self.sr_res = None;
-            self.out_res = None;
-            self.partial.clear();
-            self.id = id;
+            self.cursor = TailCursor::default();
+            self.id = (meta.dev(), meta.ino());
             self.file = Some(file);
         }
         let Ok(modified) = meta.modified() else {
@@ -289,30 +373,46 @@ impl FrameTail {
         let idle = SystemTime::now()
             .duration_since(modified)
             .unwrap_or_default();
+        let Some(file) = self.file.as_ref() else {
+            return self.fail(Fault::Unreadable);
+        };
         if idle > Duration::from_secs(3) {
-            self.samples.clear();
-            self.saw_frame_row = false;
-            self.summary = None;
+            if self.cursor.skip(file, meta.len(), &mut self.bytes).is_err() {
+                return self.fail(Fault::Unreadable);
+            }
+            self.clear_window();
             return self.fail(Fault::Stale(idle));
         }
-        self.bytes.clear();
-        self.bytes.append(&mut self.partial);
-        let Some(file) = self.file.as_mut() else {
-            return self.fail(Fault::Unreadable);
+        let first = match self.cursor.load(file, meta.len(), &mut self.bytes) {
+            Ok(Batch::Unchanged) => return self.cached,
+            Ok(Batch::Appended(first)) => first,
+            Ok(Batch::Restarted(first)) => {
+                self.clear_window();
+                first
+            }
+            Err(_) => return self.fail(Fault::Unreadable),
         };
-        let Ok(count) = file.take(MAX_READ).read_to_end(&mut self.bytes) else {
-            return self.fail(Fault::Unreadable);
-        };
-        self.offset += count as u64;
+        let frames = self.parse_rows(first, keep);
+        self.cached = frames.map(|f| Frames {
+            batch_peak_ms: None,
+            ..f
+        });
+        frames
+    }
+
+    fn parse_rows(&mut self, first: usize, keep: bool) -> Option<Frames> {
         let mut batch_peak: Option<f64> = None;
-        let mut summary_peak: Option<f64> = None;
-        let mut lines = self.bytes.split_inclusive(|b| *b == b'\n');
-        for line in &mut lines {
+        let mut new_summary = false;
+        for line in self.bytes[first..].split_inclusive(|b| *b == b'\n') {
             if !line.ends_with(b"\n") {
-                self.partial.extend_from_slice(line);
+                if line.len() > TAIL as usize || (self.collect && !keep) {
+                    self.cursor.discard = true;
+                } else if !self.cursor.discard {
+                    self.cursor.partial = line.len();
+                }
                 break;
             }
-            if std::mem::take(&mut self.discard) {
+            if std::mem::take(&mut self.cursor.discard) {
                 continue;
             }
             let Ok(line) = std::str::from_utf8(line) else {
@@ -325,13 +425,15 @@ impl FrameTail {
                 self.sr_res = None;
                 self.out_res = None;
                 batch_peak = None;
-                summary_peak = None;
+                new_summary = false;
                 continue;
             }
             if line.starts_with("# cap:") {
                 self.samples.clear();
                 self.saw_frame_row = false;
+                self.summary = None;
                 batch_peak = None;
+                new_summary = false;
                 continue;
             }
             if let Some((sr_res, out_res)) = parse_context(line) {
@@ -343,6 +445,11 @@ impl FrameTail {
                 }
                 continue;
             }
+            if self.collect && !keep {
+                // A previously inaccessible log first seen mid-recording may predate it.
+                // Its context is useful but neither the rows nor summaries are current.
+                continue;
+            }
             if let Some(summary) = parse_second(line) {
                 if !self.saw_frame_row {
                     self.samples.clear();
@@ -350,7 +457,7 @@ impl FrameTail {
                 }
                 self.saw_frame_row = false;
                 self.summary = Some(summary);
-                summary_peak = Some(summary.peak_ms);
+                new_summary = true;
                 continue;
             }
             let mut cols = line.split_ascii_whitespace();
@@ -407,9 +514,8 @@ impl FrameTail {
             }
             batch_peak = Some(batch_peak.map_or(dt, |p| p.max(dt)));
         }
-        if self.partial.len() > TAIL as usize {
-            self.partial.clear();
-            self.discard = true;
+        if batch_peak.is_some() || new_summary {
+            self.health.last_ok = Some(Instant::now());
         }
         if self.bytes.capacity() > (TAIL as usize) * 2 {
             self.bytes.clear();
@@ -417,6 +523,17 @@ impl FrameTail {
         }
 
         if !self.samples.is_empty() {
+            // A comment or an incomplete line can advance the file without changing any
+            // frame timing. Only a resolution update may need propagating in this case.
+            if batch_peak.is_none()
+                && let Some(cached) = self.cached
+            {
+                return Some(Frames {
+                    sr_res: self.sr_res,
+                    out_res: self.out_res,
+                    ..cached
+                });
+            }
             let mut sum = 0.0_f64;
             let mut peak = 0.0_f64;
             let mut gen_sum = 0_u32;
@@ -445,14 +562,16 @@ impl FrameTail {
                 let count = self.samples.len() as f64;
                 self.scratch.sort_by(f64::total_cmp);
                 let len = self.scratch.len();
-                let p50_ms = Some(self.scratch[len / 2]);
-                let p95_ms = Some(self.scratch[(len * 95 / 100).min(len - 1)]);
-                let p99_ms = self.scratch[(len * 99 / 100).min(len - 1)];
+                // Nearest rank, just like the recording histogram. Ranks start at one.
+                let percentile = |p: usize| self.scratch[(len * p).div_ceil(100) - 1];
+                let p50_ms = Some(percentile(50));
+                let p95_ms = Some(percentile(95));
+                let p99_ms = percentile(99);
                 return Some(Frames {
                     render: 1000. * count / sum,
                     generated: (gen_sum > 0).then(|| 1000. * (count + f64::from(gen_sum)) / sum),
                     average_ms: sum / count,
-                    peak_ms: peak,
+                    peak_ms: Some(peak),
                     batch_peak_ms: batch_peak,
                     p50_ms,
                     p95_ms,
@@ -471,10 +590,11 @@ impl FrameTail {
             generated: summary.generated,
             average_ms: summary.average_ms,
             peak_ms: summary.peak_ms,
-            batch_peak_ms: summary_peak,
+            batch_peak_ms: summary.peak_ms.filter(|_| new_summary),
             p50_ms: summary.p50_ms,
             p95_ms: summary.p95_ms,
-            low_1pct_fps: (summary.peak_ms > 0.).then_some(1000. / summary.peak_ms),
+            // The per-second log reports a maximum, not a P99.
+            low_1pct_fps: None,
             sr_ms: summary.sr_ms,
             fg_ms: summary.fg_ms,
             fg_factor: summary.fg_factor,
@@ -645,6 +765,18 @@ fn stat_fields(stat: &[u8]) -> Option<(u64, u64)> {
 }
 
 impl GameProbe {
+    /// Lend scratch storage to a worker, keeping the sticky PID choice available
+    /// for a synchronous recording request while that worker is running.
+    pub fn for_background_scan(&mut self) -> Self {
+        Self {
+            pid: self.pid,
+            detected: self.detected,
+            root: self.root.clone(),
+            path: std::mem::take(&mut self.path),
+            buf: std::mem::take(&mut self.buf),
+        }
+    }
+
     fn root(&self) -> &str {
         if self.root.is_empty() {
             PROC
@@ -772,14 +904,7 @@ impl GameProbe {
             .max_by_key(Candidate::rank)
     }
 
-    /// Whether `game` is still the same process instance (one `/proc` read).
-    pub fn still(&mut self, game: &Game) -> bool {
-        self.identity(game.process.pid)
-            .is_some_and(|(process, _)| process == game.process)
-    }
-
-    /// Who `pid` is: executable, Steam app and start time. A few small `/proc` reads, so callers
-    /// ask when the process changes rather than on every tick.
+    /// Read the current image even for a cached process: exec preserves start time.
     pub fn identify(&mut self, pid: u32) -> Option<Game> {
         let (process, _) = self.identity(pid)?;
         if !self.read(pid, "cmdline", CMDLINE_LIMIT) {
@@ -789,15 +914,13 @@ impl GameProbe {
         if exe.is_empty() {
             return None;
         }
-        let known = self
-            .detected
-            .filter(|c| c.process == process)
-            .and_then(|c| c.launch.map(|l| l.app));
-        let app = known.or_else(|| {
-            self.read(pid, "environ", ENVIRON_LIMIT)
-                .then(|| environ_app(&self.buf))
-                .flatten()
-        });
+        let app = self
+            .read(pid, "environ", ENVIRON_LIMIT)
+            .then(|| environ_app(&self.buf))
+            .flatten();
+        if self.identity(pid)?.0 != process {
+            return None;
+        }
         Some(Game {
             process,
             exe,
@@ -989,6 +1112,21 @@ mod probe_tests {
     }
 
     #[test]
+    fn exec_refreshes_executable_without_changing_session_identity() {
+        let proc = desktop("exec-name");
+        proc.add(599, LAUNCH, APP, 9, 1)
+            .add(600, &["/games/launcher"], APP, 10, 500);
+        let mut probe = proc.probe();
+        let pid = probe.find_any(&[]).unwrap();
+        let first = probe.identify(pid).unwrap();
+        proc.add(600, &["/games/actual"], APP, 10, 500);
+        let pid = probe.find_any(&[]).unwrap();
+        let game = probe.identify(pid).unwrap();
+        assert_eq!(first.key(), game.key());
+        assert_eq!(game.exe, "actual");
+    }
+
+    #[test]
     fn cached_steam_match_rechecks_environment_after_exec() {
         let proc = desktop("exec");
         proc.add(599, LAUNCH, APP, 9, 1)
@@ -1022,10 +1160,16 @@ mod probe_tests {
         let mut probe = proc.probe();
         assert_eq!(probe.find_any(&[]), Some(901), "larger rss, then lower PID");
         proc.add(903, &["Z:\\d\\Huge.exe"], &[], 11, 9_000_000);
+        let mut scanning = probe.for_background_scan();
+        assert_eq!(
+            scanning.find_any(&[]),
+            Some(901),
+            "worker keeps the cached game"
+        );
         assert_eq!(
             probe.find_any(&[]),
             Some(901),
-            "running game is not displaced"
+            "a simultaneous record-start keeps the cached game too"
         );
         proc.add(901, &["Z:\\b\\Big.exe"], &[], 99, 5000);
         assert_eq!(
@@ -1103,7 +1247,184 @@ mod tests {
     use std::{
         fs::{self, OpenOptions},
         io::Write,
+        path::Path,
     };
+
+    fn with_log(name: &str, check: impl FnOnce(&Path, &mut fs::File)) {
+        let path = std::env::temp_dir().join(format!("vitals-log-{name}-{}", std::process::id()));
+        let mut writer = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        check(&path, &mut writer);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recording_resets_reported_statistics_but_preserves_resolution() {
+        with_log("preview", |path, writer| {
+            let mut tail = FrameTail::default();
+            for history in ["1 300 300 - - 0", "# second 1 fps 3 dt 300 300 300 300"] {
+                writeln!(
+                    writer,
+                    "# ==== session\n# context sr 800x600 -> 1600x1200\n{history}"
+                )
+                .unwrap();
+                assert_eq!(tail.sample(path).unwrap().peak_ms, Some(300.));
+                tail.collect_raw(true);
+                assert!(tail.sample(path).is_none(), "history cannot be a fallback");
+                assert!(tail.health().last_ok.is_none());
+                writeln!(writer, "2 310 10 - - 0").unwrap();
+                let observed = tail.sample(path).unwrap();
+                assert_eq!(observed.render, 100.);
+                assert_eq!(observed.peak_ms, Some(10.));
+                assert_eq!(observed.p95_ms, Some(10.));
+                assert_eq!(observed.sr_res, Some((800, 600)));
+                assert_eq!(observed.out_res, Some((1600, 1200)));
+                assert_eq!(tail.new_frame_times(), [10.]);
+                tail.collect_raw(false);
+            }
+        });
+    }
+
+    #[test]
+    fn recording_skips_preexisting_rows_and_partial_lines() {
+        with_log("boundary", |path, writer| {
+            let mut tail = FrameTail::default();
+            assert!(tail.sample(path).is_none());
+            // Land between the initial read and start, leaving one line half-written.
+            write!(writer, "1 100 100 - - 0\n2 200 10").unwrap();
+            tail.collect_raw(true);
+            writeln!(writer, "0 - - 0\n3 210 10 - - 0").unwrap();
+            let sample = tail.sample(path).unwrap();
+            assert_eq!(sample.peak_ms, Some(10.));
+            assert_eq!(tail.new_frame_times(), [10.]);
+            tail.collect_raw(false);
+            write!(writer, "4 300 90").unwrap();
+            tail.sample(path).unwrap();
+            tail.collect_raw(true);
+            writeln!(writer, " - - 0\n5 311 11 - - 0").unwrap();
+            tail.sample(path).unwrap();
+            assert_eq!(tail.new_frame_times(), [11.]);
+        });
+    }
+
+    #[test]
+    fn same_length_rewrite_resets_cached_frames_and_partial() {
+        with_log("equal", |path, writer| {
+            let mut tail = FrameTail::default();
+            write!(writer, "1 50 50 - - 2\n2 60 10 - - 2").unwrap();
+            assert_eq!(tail.sample(path).unwrap().render, 20.);
+            tail.collect_raw(true);
+            fs::write(path, "1 20 20 - - 0\n2 40 20 - - 0").unwrap();
+            let rewritten = tail.sample(path).unwrap();
+            assert_eq!(rewritten.render, 50.);
+            assert_eq!(rewritten.generated, None);
+            assert_eq!(tail.new_frame_times(), [20.]);
+            writeln!(writer).unwrap();
+            tail.sample(path).unwrap();
+            assert_eq!(tail.new_frame_times(), [20.]);
+            assert_eq!(tail.sample(path).unwrap().batch_peak_ms, None);
+            assert!(tail.new_frame_times().is_empty());
+        });
+    }
+
+    #[test]
+    fn cache_preserves_diagnostics_without_replaying_peaks() {
+        with_log("cache", |path, writer| {
+            let mut tail = FrameTail::default();
+            writeln!(writer, "1 10 10 - - 0").unwrap();
+            assert_eq!(tail.sample(path).unwrap().batch_peak_ms, Some(10.));
+            let observed = tail.health().last_ok;
+            assert!(observed.is_some());
+            assert_eq!(tail.sample(path).unwrap().batch_peak_ms, None);
+            writeln!(writer, "# context sr 800x600 -> 1600x1200").unwrap();
+            write!(writer, "2 30 20 {}", " ".repeat(256)).unwrap();
+            let context = tail.sample(path).unwrap();
+            assert_eq!(context.sr_res, Some((800, 600)));
+            assert_eq!(context.batch_peak_ms, None);
+            assert_eq!(tail.sample(path).unwrap().average_ms, 10.);
+            assert_eq!(tail.health().last_ok, observed);
+            writeln!(writer, "- - 0").unwrap();
+            assert_eq!(tail.sample(path).unwrap().average_ms, 15.);
+        });
+    }
+
+    #[test]
+    fn first_append_to_an_empty_log_can_exceed_the_initial_tail() {
+        with_log("bulk", |path, writer| {
+            let mut tail = FrameTail::default();
+            assert!(tail.sample(path).is_none());
+            tail.collect_raw(true);
+            let rows = "1 10 10 - - 0\n".repeat(2000);
+            assert!(rows.len() as u64 > super::TAIL);
+            writer.write_all(rows.as_bytes()).unwrap();
+            tail.sample(path).unwrap();
+            assert_eq!(tail.new_frame_times().len(), 2000);
+        });
+    }
+
+    #[test]
+    fn percentiles_use_one_based_nearest_rank() {
+        with_log("quantiles", |path, writer| {
+            let mut tail = FrameTail::default();
+            for n in 1..=100 {
+                writeln!(writer, "{n} {n} {n} - - 0").unwrap();
+                let (median, p95, p99) = match n {
+                    1 => (1., 1., 1.),
+                    20 => (10., 19., 20.),
+                    21 => (11., 20., 21.),
+                    100 => (50., 95., 99.),
+                    _ => continue,
+                };
+                let sample = tail.sample(path).unwrap();
+                assert_eq!(sample.p50_ms, Some(median));
+                assert_eq!(sample.p95_ms, Some(p95));
+                assert_eq!(sample.low_1pct_fps, Some(1000. / p99));
+            }
+        });
+    }
+
+    #[test]
+    fn summaries_do_not_invent_a_peak_or_p99() {
+        with_log("summary", |path, writer| {
+            let mut tail = FrameTail::default();
+            writeln!(writer, "# second 1 fps 60").unwrap();
+            let sample = tail.sample(path).unwrap();
+            assert_eq!(sample.render, 60.);
+            assert_eq!(sample.peak_ms, None);
+            assert_eq!(sample.batch_peak_ms, None);
+            assert_eq!(sample.low_1pct_fps, None);
+            assert!(tail.health().last_ok.is_some());
+            writeln!(writer, "# second 2 fps 60 dt 16.667 16 17 24").unwrap();
+            let sample = tail.sample(path).unwrap();
+            assert_eq!(sample.peak_ms, Some(24.));
+            assert_eq!(sample.low_1pct_fps, None);
+        });
+    }
+
+    #[test]
+    fn frame_row_cap_waits_for_a_new_summary() {
+        with_log("cap-transition", |path, writer| {
+            let mut tail = FrameTail::default();
+            writeln!(writer, "# second 1 fps 20 dt 50 50 50 50").unwrap();
+            assert_eq!(tail.sample(path).unwrap().peak_ms, Some(50.));
+            writeln!(writer, "2 60 10 - - 0\n# cap: frame rows stop at frame 2").unwrap();
+            assert!(
+                tail.sample(path).is_none(),
+                "do not replay the pre-cap summary"
+            );
+            assert!(
+                tail.sample(path).is_none(),
+                "do not cache the pre-cap summary"
+            );
+            writeln!(writer, "# second 2 fps 100 dt 10 10 10 10").unwrap();
+            let sample = tail.sample(path).unwrap();
+            assert_eq!(sample.render, 100.);
+            assert_eq!(sample.batch_peak_ms, Some(10.));
+        });
+    }
 
     #[test]
     fn raw_frame_times_are_only_new_rows_and_only_when_collecting() {
@@ -1120,7 +1441,7 @@ mod tests {
 
         // Collection starts after the history was read.
         tail.collect_raw(true);
-        tail.sample(&path).unwrap();
+        assert!(tail.sample(&path).is_none(), "no current frame yet");
         assert!(tail.new_frame_times().is_empty(), "history is excluded");
         let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
         writeln!(writer, "3 50 18 - - 0\n4 70 20 - - 0").unwrap();
@@ -1140,7 +1461,10 @@ mod tests {
         // A tail that never opened the file: an existing file is history on first sight...
         let mut late = FrameTail::default();
         late.collect_raw(true);
-        late.sample(&path).unwrap();
+        assert!(
+            late.sample(&path).is_none(),
+            "history must not become reported FPS"
+        );
         assert!(late.new_frame_times().is_empty());
         // ...but a file that appears after collection began is entirely new.
         let created = dir.join("created");
@@ -1249,7 +1573,7 @@ mod tests {
         assert_eq!(capped.render, 60.0);
         assert_eq!(capped.generated, Some(240.0));
         assert_eq!(capped.average_ms, 16.667);
-        assert_eq!(capped.peak_ms, 22.5);
+        assert_eq!(capped.peak_ms, Some(22.5));
         assert_eq!(capped.batch_peak_ms, Some(22.5));
         assert_eq!(capped.p50_ms, Some(16.6));
         assert_eq!(capped.p95_ms, Some(18.0));
@@ -1273,11 +1597,52 @@ mod tests {
         assert_eq!(next.render, 50.0);
         assert_eq!(next.generated, None);
         assert_eq!(next.average_ms, 20.0);
-        assert_eq!(next.peak_ms, 24.0);
+        assert_eq!(next.peak_ms, Some(24.0));
         assert_eq!(next.batch_peak_ms, Some(24.0));
         assert_eq!(next.fg_ms, None);
         assert_eq!(next.fg_factor, None);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_history_is_not_recorded() {
+        use std::time::{Duration, SystemTime};
+        let p = std::env::temp_dir().join(format!("vm-review-stale-{}", std::process::id()));
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .unwrap();
+        writeln!(writer, "1 100 100 - - 0").unwrap();
+        writer
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        let mut t = FrameTail::default();
+        assert!(t.sample(&p).is_none());
+        t.collect_raw(true);
+        writeln!(writer, "2 110 10 - - 0").unwrap();
+        let _ = t.sample(&p);
+        fs::remove_file(&p).unwrap();
+        assert_eq!(t.new_frame_times(), [10.0]);
+    }
+
+    #[test]
+    fn same_inode_rewritten_between_ticks() {
+        let p = std::env::temp_dir().join(format!("vm-review-rewrite-{}", std::process::id()));
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .unwrap();
+        writeln!(writer, "1 100 100 - - 0").unwrap();
+        let mut t = FrameTail::default();
+        t.sample(&p).unwrap();
+        t.collect_raw(true);
+        fs::write(&p, "1 10 10 - - 0\n2 20 10 - - 0\n").unwrap();
+        let next = t.sample(&p);
+        fs::remove_file(&p).unwrap();
+        assert_eq!(next.map(|f| f.render), Some(100.0));
+        assert_eq!(t.new_frame_times(), [10.0, 10.0]);
     }
 }

@@ -104,6 +104,7 @@ pub struct ProfileState {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RecordingReport {
     pub active: bool,
+    pub saving: bool,
     pub current: Option<RecordingStatus>,
     /// The most recent finished recording since the HUD service started.
     pub last: Option<RecordingSummary>,
@@ -213,7 +214,11 @@ impl Status {
     fn profile_row(&self) -> Row {
         let p = &self.profile;
         let (level, text) = match (&p.active, &p.error) {
-            (Some(name), _) => (
+            (Some(name), Some(error)) => (
+                Level::Warn,
+                format!("無法重新載入設定檔，沿用「{name}」：{error}"),
+            ),
+            (Some(name), None) => (
                 Level::Ok,
                 format!(
                     "使用「{name}」（{}）",
@@ -266,6 +271,7 @@ impl Status {
                 },
                 format!("上次錄製：{} 筆（{}）", last.samples, last.csv_path),
             ),
+            (None, None) if r.saving => (Level::Info, "已停止錄製，正在儲存摘要…".into()),
             (None, None) => (Level::Info, "未錄製。".into()),
         };
         Row {
@@ -532,6 +538,7 @@ mod tests {
         assert_eq!(s.rows()[5].text, "未錄製。");
         s.recording = RecordingReport {
             active: true,
+            saving: false,
             current: Some(RecordingStatus {
                 csv_path: "/s/a.csv".into(),
                 game: Some("Game.exe".into()),
@@ -544,5 +551,15 @@ mod tests {
         };
         assert!(s.rows()[5].text.contains("4 筆") && s.rows()[5].text.contains("/s/a.csv"));
         assert_eq!(s.rows()[5].level, Level::Ok);
+    }
+
+    #[test]
+    fn profile_reload_error_is_visible() {
+        let mut s = base();
+        s.profile.active = Some("Cached".into());
+        s.profile.error = Some("reload failed".into());
+        let row = s.profile_row();
+        assert_eq!(row.level, Level::Warn);
+        assert!(row.text.contains("Cached"));
     }
 }
