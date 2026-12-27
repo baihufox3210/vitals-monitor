@@ -4,9 +4,14 @@ use std::{
     collections::HashMap,
     env,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+/// Shared limit for settings and profile documents, measured after JSON encoding.
+pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -282,12 +287,30 @@ fn legacy_config_path() -> PathBuf {
         .join("framehud/settings.json")
 }
 
-fn read_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(raw) => Ok(Some(raw)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+pub(crate) fn read_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid("expected a regular file"));
     }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(invalid("file exceeds 4 MiB"));
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    // A file may grow after the metadata check.
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_FILE_BYTES {
+        return Err(invalid("file exceeds 4 MiB"));
+    }
+    Ok(Some(raw))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -298,6 +321,68 @@ fn known_keys() -> Vec<String> {
     match serde_json::to_value(Config::base()) {
         Ok(Value::Object(map)) => map.into_iter().map(|(key, _)| key).collect(),
         _ => Vec::new(),
+    }
+}
+
+/// Editors send the original and edited layouts. The lock protects the *current* layout,
+/// so a change to one switch never rolls back another switch or a concurrent reorder.
+/// Older clients still send a bare array to replace the complete layout.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TilePatch {
+    base: Vec<Tile>,
+    draft: Vec<Tile>,
+}
+
+impl TilePatch {
+    fn apply(&self, current: &mut [Tile]) -> io::Result<()> {
+        // Both are complete, normalized editor snapshots. Refuse a partial or incompatible
+        // snapshot rather than mistaking missing values for user edits.
+        if self.base.len() != current.len() || self.draft.len() != current.len() {
+            return Err(invalid("incomplete tile patch"));
+        }
+        for tile in current.iter_mut() {
+            let lookup = |tiles: &[Tile]| tiles.iter().position(|t| t.metric == tile.metric);
+            let Some((a, b)) = lookup(&self.base).zip(lookup(&self.draft)) else {
+                return Err(invalid("missing or duplicate metric in tile patch"));
+            };
+            let (before, after) = (&self.base[a], &self.draft[b]);
+            if before.enabled != after.enabled {
+                tile.enabled = after.enabled;
+            }
+            if before.fields.len() != tile.fields.len() || after.fields.len() != tile.fields.len() {
+                return Err(invalid("incomplete field patch"));
+            }
+            for field in &mut tile.fields {
+                let Some((old, new)) = before
+                    .fields
+                    .iter()
+                    .find(|f| f.id == field.id)
+                    .zip(after.fields.iter().find(|f| f.id == field.id))
+                else {
+                    return Err(invalid("missing or duplicate field in tile patch"));
+                };
+                if old.enabled != new.enabled {
+                    field.enabled = new.enabled;
+                }
+            }
+        }
+        // Merge independent moves. Two edits assigning different metrics to the same
+        // position are ambiguous, so ask the user to reload instead of losing either edit.
+        let mut order: Vec<_> = current.iter().map(|t| t.metric).collect();
+        for ((before, after), slot) in self.base.iter().zip(&self.draft).zip(&mut order) {
+            if before.metric == after.metric || *slot == after.metric {
+                continue;
+            }
+            if *slot != before.metric {
+                return Err(invalid(
+                    "另一個視窗已變更指標順序，請重新載入設定後再排序。",
+                ));
+            }
+            *slot = after.metric;
+        }
+        current.sort_by_key(|tile| order.iter().position(|m| *m == tile.metric));
+        Ok(())
     }
 }
 
@@ -315,13 +400,27 @@ fn apply(disk: Option<&[u8]>, patch: &Patch) -> io::Result<(Map<String, Value>, 
             _ => Map::new(),
         },
     };
-    let old_tiles = doc.get("tiles").cloned();
+    let old_tiles = patch
+        .contains_key("tiles")
+        .then(|| doc.get("tiles").cloned())
+        .flatten();
     let known = known_keys();
     let touched: Vec<&String> = patch.keys().filter(|key| known.contains(key)).collect();
+    let mut tile_patch = None;
     for key in &touched {
-        doc.insert((*key).clone(), patch[*key].clone());
+        if *key == "tiles" && patch[*key].is_object() {
+            tile_patch = Some(TilePatch::deserialize(&patch[*key])?);
+        } else {
+            doc.insert((*key).clone(), patch[*key].clone());
+        }
     }
-    let config = Config::parse(&serde_json::to_vec(&doc)?)?;
+    // Read the merged in-memory document directly, without a JSON encode/parse round trip.
+    let entries = doc.iter().map(|(k, v)| (k.as_str(), v));
+    let mut config =
+        Config::deserialize(serde::de::value::MapDeserializer::new(entries))?.normalized();
+    if let Some(edits) = tile_patch {
+        edits.apply(&mut config.tiles)?;
+    }
     if let Value::Object(normal) = serde_json::to_value(&config)? {
         for key in touched {
             let Some(value) = normal.get(key) else {
@@ -362,14 +461,21 @@ fn merge_tiles(old: Option<&Value>, new: &Value) -> Value {
                     .and_then(Value::as_array)
                     .map_or(&[], Vec::as_slice);
                 if let Some(fields) = tile.get("fields").and_then(Value::as_array) {
-                    let fields = fields
+                    let mut merged_fields: Vec<_> = fields
                         .iter()
                         .map(|field| {
                             let base = raw_fields.iter().find(|f| f.get("id") == field.get("id"));
                             Value::Object(overlay(base, field))
                         })
                         .collect();
-                    merged.insert("fields".into(), Value::Array(fields));
+                    // This version may not know all fields in a newer settings file.
+                    merged_fields.extend(
+                        raw_fields
+                            .iter()
+                            .filter(|raw| !fields.iter().any(|f| f.get("id") == raw.get("id")))
+                            .cloned(),
+                    );
+                    merged.insert("fields".into(), Value::Array(merged_fields));
                 }
                 Value::Object(merged)
             })
@@ -379,10 +485,20 @@ fn merge_tiles(old: Option<&Value>, new: &Value) -> Value {
 
 /// Writes to a sibling file, flushes it, then renames it over the target, so a reader or a crash
 /// sees the old file or the whole new one.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Only clean up after exclusive creation succeeds. A colliding path belongs to someone else.
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
     let result = (|| {
-        let mut file = File::create(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)
@@ -408,6 +524,7 @@ fn lock_settings(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .write(true)
+        .mode(0o600)
         .open(path.with_file_name("settings.json.lock"))?;
     lock.lock()?;
     Ok(lock)
@@ -420,7 +537,11 @@ fn update_at(path: &Path, patch: &Patch, migrate: bool) -> io::Result<Config> {
         raw => raw,
     };
     let (doc, config) = apply(raw.as_deref(), patch)?;
-    write_atomic(path, &serde_json::to_vec_pretty(&doc)?)?;
+    let bytes = serde_json::to_vec_pretty(&doc)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(invalid("settings exceed 4 MiB"));
+    }
+    write_atomic(path, &bytes)?;
     Ok(config)
 }
 
@@ -454,9 +575,14 @@ impl Config {
         else {
             return Patch::new();
         };
-        new.into_iter()
+        let mut patch: Patch = new
+            .into_iter()
             .filter(|(key, value)| old.get(key) != Some(value))
-            .collect()
+            .collect();
+        if let Some(tiles) = patch.get_mut("tiles") {
+            *tiles = serde_json::json!({ "base": old["tiles"], "draft": tiles.take() });
+        }
+        patch
     }
 
     /// The settings as they would be with `patch` applied to the file right now. Nothing is written.
@@ -476,30 +602,23 @@ impl Config {
     }
 
     pub fn parse(raw: &[u8]) -> io::Result<Self> {
-        let mut config: Self = serde_json::from_slice(raw)?;
+        Ok(serde_json::from_slice::<Self>(raw)?.normalized())
+    }
+
+    pub(crate) fn normalized(self) -> Self {
+        let mut config = self;
         let mut seen = std::collections::HashSet::new();
         config.tiles.retain(|tile| seen.insert(tile.metric));
-        let frame_time_pos = config
+        let insert_at = config
             .tiles
             .iter()
-            .position(|t| t.metric == Metric::FrameTime);
-        let mut added = Metric::ALL
+            .position(|t| t.metric == Metric::FrameTime)
+            .unwrap_or(config.tiles.len());
+        let added = Metric::ALL
             .into_iter()
             .filter(|m| !seen.contains(m))
-            .map(|metric| Tile::default_for(metric, true))
-            .collect::<Vec<_>>();
-        if let Some(pos) = frame_time_pos {
-            for tile in added.drain(..) {
-                let insert_at = config
-                    .tiles
-                    .iter()
-                    .position(|t| t.metric == Metric::FrameTime)
-                    .unwrap_or(pos);
-                config.tiles.insert(insert_at, tile);
-            }
-        } else {
-            config.tiles.extend(added);
-        }
+            .map(|metric| Tile::default_for(metric, true));
+        config.tiles.splice(insert_at..insert_at, added);
         for tile in &mut config.tiles {
             tile.normalize_fields();
         }
@@ -508,7 +627,7 @@ impl Config {
         config.width = config.width.clamp(180, 1000);
         config.x = config.x.clamp(0, 500);
         config.y = config.y.clamp(0, 500);
-        Ok(config)
+        config
     }
 
     /// The GPU to monitor, or `None` for automatic.
@@ -801,5 +920,114 @@ pub(super) mod tests {
         let gpu = cfg.tiles.iter().find(|t| t.metric == Metric::Gpu).unwrap();
         assert_eq!(gpu.fields.len(), 5);
         assert!(gpu.fields.iter().all(|f| f.enabled));
+    }
+
+    #[test]
+    fn stale_editors_can_toggle_different_tiles() {
+        let fx = Fixture::new("both", Some(RICH));
+        let base = Config::parse(RICH.as_bytes()).unwrap();
+        let mut a = base.clone();
+        let mut b = base.clone();
+        a.tiles[0].enabled = false;
+        b.tiles[1].enabled = false;
+        fx.update(Value::Object(base.changes(&a))).unwrap();
+        let out = fx.update(Value::Object(base.changes(&b))).unwrap();
+        assert!(!out.tiles[0].enabled && !out.tiles[1].enabled);
+    }
+
+    #[test]
+    fn tile_edits_follow_ids_across_reorders_and_keep_extra_fields() {
+        let mut raw: Value = serde_json::from_str(RICH).unwrap();
+        let extra = json!({"id":"future", "enabled":false, "key":123});
+        raw["tiles"][0]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra.clone());
+        let fx = Fixture::new("fields", Some(&raw.to_string()));
+        let base = Config::parse(&fs::read(&fx.0).unwrap()).unwrap();
+        let mut first = base.clone();
+        first.tiles[0].fields[0].enabled = false;
+        first.tiles.swap(0, 1);
+        fx.update(Value::Object(base.changes(&first))).unwrap();
+
+        let mut other = base.clone();
+        other.tiles[0].fields[1].enabled = false;
+        other.tiles[0].fields.reverse();
+        // DMS builds this object from the original and edited arrays.
+        let patch = json!({"tiles": {"base": base.tiles, "draft": other.tiles}});
+        let before = fs::read(&fx.0).unwrap();
+        let (_, preview) = apply(Some(&before), patch.as_object().unwrap()).unwrap();
+        assert_eq!(fs::read(&fx.0).unwrap(), before);
+        let saved = fx.update(patch).unwrap();
+        assert!(preview.tiles == saved.tiles);
+        assert_eq!(saved.tiles[1].metric, Metric::Gpu);
+        assert!(!saved.wants_field(Metric::Gpu, "util"));
+        assert!(!saved.wants_field(Metric::Gpu, "temp"));
+        let gpu = &fx.disk()["tiles"][1];
+        assert_eq!(gpu["pin"], 3);
+        assert_eq!(gpu["fields"][0]["label"], "x");
+        assert_eq!(gpu["fields"].as_array().unwrap().last(), Some(&extra));
+    }
+
+    #[test]
+    fn disjoint_reorders_merge_and_conflicting_reorders_leave_the_file_alone() {
+        let fx = Fixture::new("reorder", Some(RICH));
+        let base = Config::parse(RICH.as_bytes()).unwrap();
+        let reorder = |a, b| {
+            let mut draft = base.clone();
+            draft.tiles.swap(a, b);
+            fx.update(Value::Object(base.changes(&draft)))
+        };
+        reorder(0, 1).unwrap();
+        let merged = reorder(2, 3).unwrap();
+        assert_eq!(merged.tiles[0].metric, base.tiles[1].metric);
+        assert_eq!(merged.tiles[3].metric, base.tiles[2].metric);
+        assert!(reorder(0, 1).unwrap().tiles == merged.tiles, "idempotent");
+        let before = fs::read(&fx.0).unwrap();
+        assert!(reorder(1, 2).is_err());
+        assert_eq!(fs::read(&fx.0).unwrap(), before);
+    }
+
+    #[test]
+    fn invalid_tile_patch_does_not_partially_apply() {
+        let fx = Fixture::new("partial", Some(RICH));
+        let base = Config::parse(RICH.as_bytes()).unwrap();
+        let mut draft = base.clone();
+        draft.columns = 2;
+        draft.tiles[0].fields.pop();
+        assert!(fx.update(Value::Object(base.changes(&draft))).is_err());
+        draft.tiles[0] = draft.tiles[1].clone();
+        assert!(fx.update(Value::Object(base.changes(&draft))).is_err());
+        assert_eq!(fs::read_to_string(&fx.0).unwrap(), RICH);
+    }
+
+    #[test]
+    fn settings_limit_applies_to_encoded_output_and_input() {
+        let fx = Fixture::new("limits", Some(RICH));
+        let limit = super::MAX_FILE_BYTES as usize;
+        // JSON escaping can take a smaller patch over the limit.
+        assert!(fx.update(json!({"css": "\n".repeat(limit/2)})).is_err());
+        assert_eq!(fs::read_to_string(&fx.0).unwrap(), RICH);
+        let mut raw = RICH.to_owned();
+        raw.push_str(&" ".repeat(limit - raw.len()));
+        fs::write(&fx.0, &raw).unwrap();
+        assert_eq!(super::read_document(&fx.0).unwrap().unwrap().len(), limit);
+        raw.push(' ');
+        fs::write(&fx.0, &raw).unwrap();
+        assert!(fx.update(json!({"width": 500})).is_err());
+        assert_eq!(fs::read_to_string(&fx.0).unwrap(), raw);
+    }
+
+    #[test]
+    fn settings_and_lock_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new("permissions", None);
+        fx.update(json!({"timing_path": ""})).unwrap();
+        for path in [&fx.0, &fx.0.with_extension("json.lock")] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }
