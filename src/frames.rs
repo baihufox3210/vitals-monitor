@@ -143,7 +143,7 @@ fn parse_second(line: &str) -> Option<SecondSummary> {
     }
 
     let render = fps.or_else(|| dt_avg.map(|avg| 1000. / avg))?;
-    let average_ms = dt_avg.unwrap_or_else(|| 1000. / render);
+    let average_ms = dt_avg.unwrap_or(1000. / render);
     let peak_ms = dt_max.unwrap_or(average_ms).max(average_ms);
     let generated = generated_factor.map(|n| render * (1. + f64::from(n)));
     Some(SecondSummary {
@@ -349,7 +349,7 @@ impl FrameTail {
                     batch_peak_ms: batch_peak,
                     p50_ms,
                     p95_ms,
-                    low_1pct_fps: (p99_ms > 0.).then(|| 1000. / p99_ms),
+                    low_1pct_fps: (p99_ms > 0.).then_some(1000. / p99_ms),
                     sr_ms: (sr_cnt > 0).then(|| sr_sum / f64::from(sr_cnt)),
                     fg_ms: (fg_cnt > 0).then(|| fg_sum / f64::from(fg_cnt)),
                     fg_factor: (max_n > 0).then(|| max_n + 1),
@@ -367,7 +367,7 @@ impl FrameTail {
             batch_peak_ms: summary_peak,
             p50_ms: summary.p50_ms,
             p95_ms: summary.p95_ms,
-            low_1pct_fps: (summary.peak_ms > 0.).then(|| 1000. / summary.peak_ms),
+            low_1pct_fps: (summary.peak_ms > 0.).then_some(1000. / summary.peak_ms),
             sr_ms: summary.sr_ms,
             fg_ms: summary.fg_ms,
             fg_factor: summary.fg_factor,
@@ -377,56 +377,273 @@ impl FrameTail {
     }
 }
 
+const PROC: &str = "/proc";
+const CMDLINE_LIMIT: u64 = 4096;
+const ENVIRON_LIMIT: u64 = 64 * 1024;
+
+/// Wine/Proton runtime processes with Windows-form names that are never the game.
+const WINE_RUNTIME: &[&str] = &[
+    "conhost.exe",
+    "explorer.exe",
+    "plugplay.exe",
+    "rpcss.exe",
+    "rundll32.exe",
+    "services.exe",
+    "start.exe",
+    "steam.exe",
+    "svchost.exe",
+    "tabtip.exe",
+    "wineboot.exe",
+    "winedevice.exe",
+    "winemenubuilder.exe",
+    "xalia.exe",
+];
+/// Native runtime processes that inherit a Steam launch's environment.
+const STEAM_RUNTIME: &[&str] = &[
+    "bash",
+    "bwrap",
+    "pressure-vessel-adverb",
+    "pressure-vessel-wrap",
+    "proton",
+    "pv-bwrap",
+    "python3",
+    "reaper",
+    "sh",
+    "srt-bwrap",
+    "steam",
+    "steam-runtime-launcher-service",
+    "wine",
+    "wine-preloader",
+    "wine64",
+    "wine64-preloader",
+    "wineserver",
+];
+
+/// PID plus start time, so a reused PID never matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Identity {
+    pid: u32,
+    start: u64,
+}
+
+/// A live same-user `reaper SteamLaunch AppId=N` process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Launch {
+    reaper: Identity,
+    app: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    process: Identity,
+    rss: u64,
+    windows: bool,
+    launch: Option<Launch>,
+}
+
+impl Candidate {
+    /// Steam-launched first, then larger resident set, then the lower PID.
+    fn rank(&self) -> (bool, u64, std::cmp::Reverse<u32>) {
+        (
+            self.launch.is_some(),
+            self.rss,
+            std::cmp::Reverse(self.process.pid),
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct GameProbe {
     pid: Option<u32>,
     path: String,
     buf: Vec<u8>,
-    exe_name: Vec<u8>,
+    /// Empty means the real `/proc`; tests point this at a synthetic tree.
+    root: String,
+    detected: Option<Candidate>,
+}
+
+fn argv0(cmdline: &[u8]) -> &[u8] {
+    cmdline.split(|b| *b == 0).next().unwrap_or_default()
+}
+
+fn basename(path: &[u8]) -> &[u8] {
+    path.rsplit(|b| *b == b'/' || *b == b'\\')
+        .next()
+        .unwrap_or_default()
+}
+
+/// Wine sets a Windows process's argv0 to its Windows path, e.g. `Z:\games\Game.exe`.
+fn is_windows_exe(path: &[u8]) -> bool {
+    path.len() >= 8
+        && path[0].is_ascii_alphabetic()
+        && path[1..3] == *b":\\"
+        && path[path.len() - 4..].eq_ignore_ascii_case(b".exe")
+}
+
+/// The app ID of a `reaper SteamLaunch AppId=N -- ...` command line.
+fn launch_app(cmdline: &[u8]) -> Option<u64> {
+    let mut args = cmdline.split(|b| *b == 0);
+    if basename(args.next()?) != b"reaper" {
+        return None;
+    }
+    let (mut steam, mut app) = (false, None);
+    for arg in args.take_while(|arg| *arg != b"--") {
+        if arg == b"SteamLaunch" {
+            steam = true;
+        } else if let Some(id) = arg.strip_prefix(b"AppId=") {
+            app = std::str::from_utf8(id).ok()?.parse::<u64>().ok();
+        }
+    }
+    app.filter(|id| steam && *id != 0)
+}
+
+fn environ_app(environ: &[u8]) -> Option<u64> {
+    environ.split(|b| *b == 0).find_map(|entry| {
+        let (key, value) = std::str::from_utf8(entry).ok()?.split_once('=')?;
+        if key != "SteamAppId" && key != "STEAM_COMPAT_APP_ID" {
+            return None;
+        }
+        value.parse::<u64>().ok().filter(|id| *id != 0)
+    })
+}
+
+/// Start time (field 22) and resident pages (field 24) from `/proc/PID/stat`.
+fn stat_fields(stat: &[u8]) -> Option<(u64, u64)> {
+    let close = stat.iter().rposition(|b| *b == b')')?;
+    let mut fields = std::str::from_utf8(&stat[close + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    let start = fields.nth(19)?.parse().ok()?;
+    let rss = fields.nth(1)?.parse().ok()?;
+    Some((start, rss))
 }
 
 impl GameProbe {
-    fn matches_pid(&mut self, pid: u32, target: &[u8]) -> bool {
-        self.path.clear();
-        let _ = write!(&mut self.path, "/proc/{pid}/cmdline");
-        let Ok(file) = File::open(&self.path) else {
-            return false;
-        };
-        self.buf.clear();
-        if file.take(4096).read_to_end(&mut self.buf).is_err() {
-            return false;
+    fn root(&self) -> &str {
+        if self.root.is_empty() {
+            PROC
+        } else {
+            &self.root
         }
-        let first = self.buf.split(|b| *b == 0).next().unwrap_or_default();
-        first
-            .rsplit(|b| *b == b'/' || *b == b'\\')
-            .next()
-            .unwrap_or_default()
-            .eq_ignore_ascii_case(target)
     }
 
-    /// Extracts the executable name from the process at `pid`.
-    fn exe_of(&mut self, pid: u32) -> Option<()> {
+    fn read(&mut self, pid: u32, file: &str, limit: u64) -> bool {
         self.path.clear();
-        let _ = write!(&mut self.path, "/proc/{pid}/cmdline");
-        let file = File::open(&self.path).ok()?;
+        let root = if self.root.is_empty() {
+            PROC
+        } else {
+            self.root.as_str()
+        };
+        let _ = write!(&mut self.path, "{root}/{pid}/{file}");
         self.buf.clear();
-        file.take(4096).read_to_end(&mut self.buf).ok()?;
-        let first = self.buf.split(|b| *b == 0).next().unwrap_or_default();
-        let name = first
-            .rsplit(|b| *b == b'/' || *b == b'\\')
-            .next()
-            .unwrap_or_default();
-        if name.is_empty() {
+        File::open(&self.path).is_ok_and(|f| f.take(limit).read_to_end(&mut self.buf).is_ok())
+    }
+
+    fn owned(&self, pid: u32) -> bool {
+        fs::metadata(format!("{}/{pid}", self.root()))
+            .is_ok_and(|meta| meta.uid() == unsafe { libc::geteuid() })
+    }
+
+    fn identity(&mut self, pid: u32) -> Option<(Identity, u64)> {
+        if !self.read(pid, "stat", 1024) {
             return None;
         }
-        self.exe_name.clear();
-        self.exe_name.extend_from_slice(name);
-        Some(())
+        let (start, rss) = stat_fields(&self.buf)?;
+        Some((Identity { pid, start }, rss))
     }
 
-    fn is_blacklisted(&self, blacklist: &[&str]) -> bool {
-        let name = std::str::from_utf8(&self.exe_name).unwrap_or("");
-        blacklist.iter().any(|b| name.eq_ignore_ascii_case(b))
+    fn matches_pid(&mut self, pid: u32, target: &[u8]) -> bool {
+        self.read(pid, "cmdline", CMDLINE_LIMIT)
+            && basename(argv0(&self.buf)).eq_ignore_ascii_case(target)
+    }
+
+    /// Classifies the command line in `buf`: `Some(windows)` unless blacklisted or a runtime helper.
+    fn screen(&self, blacklist: &[&str]) -> Option<bool> {
+        let path = argv0(&self.buf);
+        let name = std::str::from_utf8(basename(path)).ok()?;
+        let windows = is_windows_exe(path);
+        let runtime = if windows { WINE_RUNTIME } else { STEAM_RUNTIME };
+        let excluded = blacklist
+            .iter()
+            .chain(runtime)
+            .any(|b| name.eq_ignore_ascii_case(b));
+        (!name.is_empty() && !excluded).then_some(windows)
+    }
+
+    fn launch_alive(&mut self, launch: Launch) -> bool {
+        let pid = launch.reaper.pid;
+        self.read(pid, "cmdline", CMDLINE_LIMIT)
+            && launch_app(&self.buf) == Some(launch.app)
+            && self.owned(pid)
+            && self
+                .identity(pid)
+                .is_some_and(|(id, _)| id == launch.reaper)
+    }
+
+    fn evaluate(&mut self, pid: u32, windows: bool, launches: &[Launch]) -> Option<Candidate> {
+        if !self.owned(pid) {
+            return None;
+        }
+        let launch = if !launches.is_empty() && self.read(pid, "environ", ENVIRON_LIMIT) {
+            environ_app(&self.buf).and_then(|app| launches.iter().find(|l| l.app == app).copied())
+        } else {
+            None
+        };
+        if !windows && launch.is_none() {
+            return None;
+        }
+        let (process, rss) = self.identity(pid)?;
+        Some(Candidate {
+            process,
+            rss,
+            windows,
+            launch,
+        })
+    }
+
+    /// The cached game is kept only while it and the Steam launch it relied on still run.
+    fn still_valid(&mut self, known: Candidate, blacklist: &[&str]) -> bool {
+        let pid = known.process.pid;
+        // A successful exec keeps the PID and start time but may change credentials and environment.
+        self.owned(pid)
+            && self.read(pid, "cmdline", CMDLINE_LIMIT)
+            && self.screen(blacklist) == Some(known.windows)
+            && self
+                .identity(pid)
+                .is_some_and(|(id, _)| id == known.process)
+            && known.launch.is_none_or(|launch| {
+                self.read(pid, "environ", ENVIRON_LIMIT)
+                    && environ_app(&self.buf) == Some(launch.app)
+                    && self.launch_alive(launch)
+            })
+    }
+
+    fn scan(&mut self, blacklist: &[&str]) -> Option<Candidate> {
+        let mut launches = Vec::new();
+        let mut screened = Vec::new();
+        for entry in fs::read_dir(self.root()).ok()?.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
+                continue;
+            };
+            if pid <= 1 || !self.read(pid, "cmdline", CMDLINE_LIMIT) {
+                continue;
+            }
+            if let Some(app) = launch_app(&self.buf) {
+                if self.owned(pid)
+                    && let Some((reaper, _)) = self.identity(pid)
+                {
+                    launches.push(Launch { reaper, app });
+                }
+            } else if let Some(windows) = self.screen(blacklist) {
+                screened.push((pid, windows));
+            }
+        }
+        // Native processes need a live launch, which also bounds environ reads to Steam sessions.
+        screened
+            .into_iter()
+            .filter(|&(_, windows)| windows || !launches.is_empty())
+            .filter_map(|(pid, windows)| self.evaluate(pid, windows, &launches))
+            .max_by_key(Candidate::rank)
     }
 
     pub fn find(&mut self, target: &str) -> Option<u32> {
@@ -437,7 +654,7 @@ impl GameProbe {
             return Some(pid);
         }
         let mut found = None;
-        for entry in fs::read_dir("/proc").ok()?.flatten() {
+        for entry in fs::read_dir(self.root()).ok()?.flatten() {
             let name = entry.file_name();
             let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
@@ -451,67 +668,230 @@ impl GameProbe {
         found
     }
 
-    /// Find any running game process, excluding blacklisted names.
-    /// Returns the PID of the first candidate.
+    /// Find a running game owned by this user, excluding blacklisted executable names.
+    ///
+    /// A process qualifies with a Windows-form argv0 set by Wine (`X:\...\name.exe`), or with a
+    /// nonzero Steam app ID matching a live same-user `reaper SteamLaunch AppId=N`. Ordinary
+    /// desktop and system processes never qualify. The result stays fixed while it is valid.
     pub fn find_any(&mut self, blacklist: &[&str]) -> Option<u32> {
-        if let Some(pid) = self.pid {
-            // Check if the cached PID still runs and isn't blacklisted.
-            if self.exe_of(pid).is_some() && !self.is_blacklisted(blacklist) {
-                // Still alive and not blacklisted — keep it.
-                return Some(pid);
-            } else {
-                self.pid = None;
-            }
+        if let Some(known) = self.detected
+            && self.still_valid(known, blacklist)
+        {
+            return Some(known.process.pid);
         }
-        let mut found = None;
-        for entry in fs::read_dir("/proc").ok()?.flatten() {
-            let name = entry.file_name();
-            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
+        self.detected = self.scan(blacklist);
+        self.detected.map(|c| c.process.pid)
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::GameProbe;
+    use std::{fs, path::PathBuf};
+
+    /// A synthetic `/proc` tree; nothing touches real processes.
+    struct Proc(PathBuf);
+
+    impl Proc {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("vitals-monitor-proc-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn add(&self, pid: u32, argv: &[&str], env: &[&str], start: u64, rss: u64) -> &Self {
+            let dir = self.0.join(pid.to_string());
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            let join = |parts: &[&str]| {
+                parts
+                    .iter()
+                    .flat_map(|p| p.bytes().chain([0]))
+                    .collect::<Vec<_>>()
             };
-            if self.exe_of(pid).is_none() {
-                continue;
-            }
-            // Skip kernel threads and common system processes.
-            let exe_str = std::str::from_utf8(&self.exe_name).unwrap_or("");
-            if exe_str.is_empty() || self.is_blacklisted(blacklist) {
-                continue;
-            }
-            // Skip known non-game processes.
-            let system_processes = [
-                "systemd",
-                "bash",
-                "sh",
-                "zsh",
-                "fish",
-                "Xorg",
-                "Xwayland",
-                "wayland",
-                "sway",
-                "hyprland",
-                "gamescope",
-                "pipewire",
-                "pulseaudio",
-                "wireplumber",
-                "dbus-daemon",
-                "polkitd",
-                "upowerd",
-                "vitals-monitor",
-                "framehud",
-                "dms",
-                "quickshell",
-            ];
-            let is_system = system_processes
-                .iter()
-                .any(|s| exe_str.eq_ignore_ascii_case(s));
-            if is_system {
-                continue;
-            }
-            found = Some(pid);
-            break;
+            fs::write(dir.join("cmdline"), join(argv)).unwrap();
+            fs::write(dir.join("environ"), join(env)).unwrap();
+            let mut fields = vec!["0".to_string(); 22];
+            fields[0] = "S".into();
+            fields[19] = start.to_string();
+            fields[21] = rss.to_string();
+            // The comm contains ") " to exercise last-parenthesis parsing.
+            let stat = format!("{pid} (odd) name) {}\n", fields.join(" "));
+            fs::write(dir.join("stat"), stat).unwrap();
+            self
         }
-        self.pid = found;
-        found
+
+        fn remove(&self, pid: u32) {
+            fs::remove_dir_all(self.0.join(pid.to_string())).unwrap();
+        }
+
+        fn probe(&self) -> GameProbe {
+            GameProbe {
+                root: self.0.to_string_lossy().into_owned(),
+                ..GameProbe::default()
+            }
+        }
+    }
+
+    impl Drop for Proc {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const APP: &[&str] = &["SteamAppId=1234"];
+    const LAUNCH: &[&str] = &["reaper", "SteamLaunch", "AppId=1234", "--", "x"];
+
+    fn desktop(name: &str) -> Proc {
+        let proc = Proc::new(name);
+        proc.add(1, &["/sbin/init"], &[], 1, 3000)
+            .add(2, &[], &[], 1, 0)
+            .add(310, &["/usr/lib/systemd/systemd-journald"], &[], 2, 9000)
+            .add(320, &["/usr/bin/niri", "--session"], &[], 3, 90000)
+            .add(330, &["kitty"], &[], 4, 50000)
+            .add(340, &["/usr/lib/firefox/firefox"], &[], 5, 900000);
+        proc
+    }
+
+    #[test]
+    fn desktop_runtime_helpers_and_false_exe_names_are_not_games() {
+        let proc = desktop("desktop");
+        proc.add(400, &["wineserver"], &[], 7, 100)
+            .add(401, &["C:\\windows\\system32\\services.exe"], &[], 7, 100)
+            .add(
+                402,
+                &["C:\\windows\\system32\\explorer.exe", "/desktop"],
+                &[],
+                7,
+                100,
+            )
+            .add(403, &["/usr/bin/tool.exe"], &[], 7, 9_000_000)
+            .add(404, &["notes.exe"], &[], 7, 9_000_000)
+            .add(405, &["./build/App.EXE"], &[], 7, 9_000_000)
+            .add(406, &["C:game.exe"], &[], 7, 9_000_000);
+        assert_eq!(proc.probe().find_any(&[]), None);
+        // PID 1 never qualifies, whatever it looks like.
+        proc.add(1, &["Z:\\init\\Game.exe"], &[], 1, 9_000_000);
+        assert_eq!(proc.probe().find_any(&[]), None);
+    }
+
+    #[test]
+    fn detects_windows_form_game_and_honours_blacklist() {
+        let proc = desktop("wine");
+        proc.add(
+            500,
+            &["Z:\\home\\u\\WW\\Client-Win64-Shipping.exe"],
+            &[],
+            8,
+            4_000_000,
+        );
+        assert_eq!(proc.probe().find_any(&[]), Some(500));
+        assert_eq!(proc.probe().find_any(&["client-win64-shipping.EXE"]), None);
+    }
+
+    #[test]
+    fn native_game_needs_a_matching_steam_launch() {
+        let proc = desktop("native");
+        proc.add(600, &["/games/Game/game.x86_64"], APP, 9, 500_000)
+            .add(601, &["/usr/bin/python3", "proton"], APP, 9, 9_000_000)
+            .add(602, &["pressure-vessel-wrap"], APP, 9, 9_000_000)
+            .add(603, &["/games/zero"], &["SteamAppId=0"], 9, 9_000_000);
+        assert_eq!(proc.probe().find_any(&[]), None);
+        proc.add(
+            599,
+            &["reaper", "SteamLaunch", "AppId=999", "--", "x"],
+            APP,
+            9,
+            1,
+        );
+        assert_eq!(proc.probe().find_any(&[]), None, "mismatched app ID");
+        proc.add(599, &["reaper", "AppId=1234", "--", "x"], APP, 9, 1);
+        assert_eq!(proc.probe().find_any(&[]), None, "not a SteamLaunch");
+        proc.add(599, LAUNCH, APP, 9, 1);
+        assert_eq!(proc.probe().find_any(&[]), Some(600));
+    }
+
+    #[test]
+    fn steam_evidence_expires_with_its_launch() {
+        let proc = desktop("expire");
+        proc.add(599, LAUNCH, APP, 9, 1)
+            .add(600, &["/games/game.x86_64"], APP, 10, 500)
+            .add(700, &["Z:\\g\\Plain.exe"], &[], 10, 9_000_000);
+        let mut probe = proc.probe();
+        assert_eq!(probe.find_any(&[]), Some(600), "launch outranks size");
+        // A different launch reusing the reaper's PID does not keep the native match alive.
+        proc.add(599, &["reaper", "SteamLaunch", "AppId=77"], APP, 50, 1);
+        assert_eq!(probe.find_any(&[]), Some(700));
+        proc.remove(599);
+        proc.remove(700);
+        assert_eq!(probe.find_any(&[]), None, "stale native match");
+    }
+
+    #[test]
+    fn cached_steam_match_rechecks_environment_after_exec() {
+        let proc = desktop("exec");
+        proc.add(599, LAUNCH, APP, 9, 1)
+            .add(600, &["/games/game.x86_64"], APP, 10, 500);
+        let mut probe = proc.probe();
+        assert_eq!(probe.find_any(&[]), Some(600));
+        // Same PID and start time, but the new image carries a different app ID.
+        proc.add(600, &["/games/game.x86_64"], &["SteamAppId=77"], 10, 500);
+        assert_eq!(probe.find_any(&[]), None);
+    }
+
+    #[test]
+    fn proton_game_falls_back_to_wine_evidence_when_launch_ends() {
+        let proc = desktop("proton");
+        proc.add(599, LAUNCH, APP, 9, 1)
+            .add(800, &["Z:\\g\\Proton.exe"], APP, 10, 10);
+        let mut probe = proc.probe();
+        assert_eq!(probe.find_any(&[]), Some(800));
+        proc.remove(599);
+        assert_eq!(probe.find_any(&[]), Some(800));
+        proc.remove(800);
+        assert_eq!(probe.find_any(&[]), None);
+    }
+
+    #[test]
+    fn ranking_and_cache_are_stable() {
+        let proc = desktop("rank");
+        proc.add(900, &["Z:\\a\\Small.exe"], &[], 10, 1000)
+            .add(902, &["Z:\\c\\Twin.exe"], &[], 10, 5000)
+            .add(901, &["Z:\\b\\Big.exe"], &[], 10, 5000);
+        let mut probe = proc.probe();
+        assert_eq!(probe.find_any(&[]), Some(901), "larger rss, then lower PID");
+        proc.add(903, &["Z:\\d\\Huge.exe"], &[], 11, 9_000_000);
+        assert_eq!(
+            probe.find_any(&[]),
+            Some(901),
+            "running game is not displaced"
+        );
+        proc.add(901, &["Z:\\b\\Big.exe"], &[], 99, 5000);
+        assert_eq!(
+            probe.find_any(&[]),
+            Some(903),
+            "reused PID triggers a rescan"
+        );
+    }
+
+    #[test]
+    fn named_target_matching_is_unchanged() {
+        let proc = desktop("named");
+        proc.add(
+            1000,
+            &["Z:\\x\\Client-Win64-Shipping.exe", "-dx12"],
+            &[],
+            40,
+            1,
+        );
+        let mut probe = proc.probe();
+        assert_eq!(probe.find("client-win64-shipping.exe"), Some(1000));
+        assert_eq!(probe.find("kitty"), Some(330));
+        assert_eq!(probe.find("Shipping.exe"), None);
+        proc.remove(1000);
+        assert_eq!(probe.find("Client-Win64-Shipping.exe"), None);
     }
 }
 

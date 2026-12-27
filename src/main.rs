@@ -2,6 +2,7 @@ mod config;
 mod dms;
 mod frames;
 mod gnumon;
+mod hover;
 mod overlay;
 mod settings;
 mod system;

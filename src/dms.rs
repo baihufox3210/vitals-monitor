@@ -2,15 +2,94 @@ use crate::{config::Config, overlay::Overlay};
 use gtk::{
     Application, CssProvider, StyleContext, gdk, gio, glib::translate::ToGlibPtr, prelude::*,
 };
-use std::{cell::RefCell, ffi::CString, process::Command, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, ffi::CString, process::Command, rc::Rc};
 
 type Hud = Rc<RefCell<Overlay>>;
+
+/// Stopped tokens remembered so a request that was overtaken by its own stop stays dead.
+const CANCELLED_TOKENS: usize = 64;
+const TOKEN_LIMIT: usize = 128;
+
+/// Who owns the current preview. A Dash session passes an opaque token that it keeps for every
+/// update of one preview and replaces after a stop or close. Clients without a token keep the old
+/// behaviour: their preview is anonymous and their stop closes any preview.
+///
+/// Each control call is a separate process, so a stop sent while the page closes can reach the
+/// service before the preview request that was already in flight. A token stop therefore also
+/// cancels its token: a later preview carrying it is refused instead of mapping a stale HUD. A
+/// stop whose token does not own the preview (an older session's cancellation) changes nothing.
+#[derive(Default)]
+struct Previews {
+    /// `None`: no preview. `Some(None)`: an anonymous preview.
+    owner: Option<Option<String>>,
+    cancelled: VecDeque<String>,
+}
+
+impl Previews {
+    #[cfg(test)]
+    fn active(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    /// Checks a preview request before anything changes.
+    fn admit(&self, token: Option<&str>) -> Result<(), String> {
+        match token {
+            Some(t) if self.cancelled.iter().any(|c| c == t) => {
+                Err("此預覽已關閉，忽略逾時的預覽要求".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn begin(&mut self, token: Option<&str>) {
+        self.owner = Some(token.map(str::to_owned));
+    }
+
+    fn applied(&mut self) {
+        self.owner = None;
+    }
+
+    /// Returns whether the preview ended and the applied settings must be restored.
+    fn stop(&mut self, token: Option<&str>) -> bool {
+        let Some(token) = token else {
+            return self.owner.take().is_some();
+        };
+        if !self.cancelled.iter().any(|c| c == token) {
+            if self.cancelled.len() == CANCELLED_TOKENS {
+                self.cancelled.pop_front();
+            }
+            self.cancelled.push_back(token.to_owned());
+        }
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|o| o.as_deref() == Some(token))
+        {
+            self.owner = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// An empty argument means no token, so callers may always pass the position.
+fn token(arg: Option<&str>) -> Result<Option<&str>, String> {
+    match arg.filter(|t| !t.is_empty()) {
+        Some(t) if t.len() > TOKEN_LIMIT || t.chars().any(char::is_control) => {
+            Err("預覽識別碼無效".into())
+        }
+        other => Ok(other),
+    }
+}
 
 struct Session {
     hud: Hud,
     applied: Config,
-    style: Option<CssProvider>,
+    /// The custom provider and the text it was built from.
+    style: Option<(CssProvider, String)>,
     screen: gdk::Screen,
+    previews: Previews,
 }
 
 impl Session {
@@ -25,38 +104,61 @@ impl Session {
             applied,
             style: None,
             screen,
+            previews: Previews::default(),
         };
         if let Ok(css) = provider(&session.applied.css) {
-            session.set_style(css);
+            session.set_style(css, &session.applied.css.clone());
         }
         Overlay::configure(&session.hud, session.applied.clone());
         Ok(session)
     }
-    fn set_style(&mut self, provider: CssProvider) {
-        if let Some(old) = self.style.replace(provider.clone()) {
+    fn set_style(&mut self, provider: CssProvider, text: &str) {
+        // Swapping in an identical stylesheet would still restyle every HUD widget.
+        if self.style.as_ref().is_some_and(|(_, old)| old == text) {
+            return;
+        }
+        if let Some((old, _)) = self.style.replace((provider.clone(), text.to_owned())) {
             StyleContext::remove_provider_for_screen(&self.screen, &old);
         }
         StyleContext::add_provider_for_screen(&self.screen, &provider, 800);
     }
-    fn update(&mut self, operation: &str, json: Option<&str>) -> Result<(), String> {
+    /// Arguments after the operation: `apply JSON`, `preview JSON [TOKEN]`, `stop-preview [TOKEN]`.
+    fn update(&mut self, operation: &str, args: &[Option<&str>]) -> Result<(), String> {
+        let arg = |i: usize| args.get(i).copied().flatten();
         match operation {
             "apply" | "preview" => {
-                let config = Config::parse(json.ok_or("缺少設定資料")?.as_bytes())
+                let preview = operation == "preview";
+                let owner = if preview { token(arg(1))? } else { None };
+                if preview {
+                    self.previews.admit(owner)?;
+                }
+                let config = Config::parse(arg(0).ok_or("缺少設定資料")?.as_bytes())
                     .map_err(|e| e.to_string())?;
                 if config.target.trim().is_empty() {
                     return Err("請輸入遊戲執行檔名稱".into());
                 }
                 let css = provider(&config.css)?;
-                if operation == "apply" {
+                if preview {
+                    self.previews.begin(owner);
+                } else {
                     config.save().map_err(|e| format!("無法儲存設定：{e}"))?;
                     self.applied = config.clone();
+                    self.previews.applied();
                 }
-                self.set_style(css);
-                Overlay::set_preview(&self.hud, operation == "preview", config);
+                self.set_style(css, &config.css);
+                Overlay::set_preview(&self.hud, preview, config);
             }
             "stop-preview" => {
-                let css = provider(&self.applied.css).or_else(|_| provider(""))?;
-                self.set_style(css);
+                // Dash sends this on every unload and visibility change, also after a preview
+                // ended or another session took it over; only the owner's stop restores.
+                if !self.previews.stop(token(arg(0))?) {
+                    return Ok(());
+                }
+                let (css, text) = match provider(&self.applied.css) {
+                    Ok(css) => (css, self.applied.css.clone()),
+                    Err(_) => (provider("")?, String::new()),
+                };
+                self.set_style(css, &text);
                 Overlay::set_preview(&self.hud, false, self.applied.clone());
             }
             _ => return Err("未知的 Vitals Monitor 操作".into()),
@@ -85,8 +187,17 @@ pub fn read_config() -> i32 {
     }
 }
 
+/// Only a tokenless legacy stop may skip a service that is not running. A tagged stop (valid or
+/// not) can outrun the startup its preview triggered, so it must start the service like a preview
+/// does: the Type=dbus unit makes `start` wait until the owner appears, and the late preview is
+/// then cancelled instead of showing. An invalid tag is rejected by the service, not treated as legacy.
+fn active_only(args: &[String]) -> bool {
+    args.get(2).is_some_and(|op| op == "stop-preview")
+        && matches!(token(args.get(3).map(String::as_str)), Ok(None))
+}
+
 pub fn control(args: &[String]) -> i32 {
-    let active_only = args.get(2).is_some_and(|op| op == "stop-preview");
+    let active_only = active_only(args);
     let mut command = Command::new("systemctl");
     command.args([
         "--user",
@@ -128,7 +239,7 @@ pub fn run(args: &[String]) -> i32 {
                 state
                     .as_mut()
                     .expect("initialized session")
-                    .update(argument(2).ok_or("缺少操作")?, argument(3))?;
+                    .update(argument(2).ok_or("缺少操作")?, &[argument(3), argument(4)])?;
             }
             Ok::<_, String>(())
         })();
@@ -148,4 +259,96 @@ pub fn run(args: &[String]) -> i32 {
         0
     });
     app.run_with_args(args).value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CANCELLED_TOKENS, Previews, token};
+
+    #[test]
+    fn stop_that_overtakes_its_preview_cancels_it() {
+        let mut p = Previews::default();
+        assert!(!p.stop(Some("a")), "nothing to restore yet");
+        assert!(p.admit(Some("a")).is_err(), "late preview of a closed page");
+        assert!(!p.active());
+    }
+
+    #[test]
+    fn token_survives_updates_until_its_stop() {
+        let mut p = Previews::default();
+        for _ in 0..3 {
+            p.admit(Some("a")).unwrap();
+            p.begin(Some("a"));
+        }
+        assert!(p.stop(Some("a")));
+        assert!(!p.active());
+        assert!(p.admit(Some("a")).is_err());
+        p.admit(Some("b")).unwrap();
+    }
+
+    #[test]
+    fn older_cancellation_leaves_a_newer_preview_alone() {
+        let mut p = Previews::default();
+        p.begin(Some("old"));
+        p.begin(Some("new"));
+        assert!(!p.stop(Some("old")));
+        assert!(p.active());
+        assert!(p.stop(Some("new")));
+        // A cancellation for a page that never previewed also leaves the live one alone.
+        p.begin(Some("live"));
+        assert!(!p.stop(Some("closed-page")));
+        assert!(p.active());
+    }
+
+    #[test]
+    fn tokenless_clients_keep_the_old_protocol() {
+        let mut p = Previews::default();
+        assert!(!p.stop(None));
+        p.admit(None).unwrap();
+        p.begin(None);
+        assert!(
+            !p.stop(Some("x")),
+            "a token stop cannot close an anonymous preview"
+        );
+        assert!(p.stop(None));
+        p.begin(Some("t"));
+        assert!(p.stop(None), "legacy stop still closes any preview");
+        p.begin(Some("t2"));
+        p.applied();
+        assert!(!p.active());
+        assert!(!p.stop(Some("t2")));
+    }
+
+    #[test]
+    fn cancelled_tokens_are_bounded() {
+        let mut p = Previews::default();
+        for i in 0..CANCELLED_TOKENS + 10 {
+            p.stop(Some(&i.to_string()));
+            p.stop(Some(&i.to_string()));
+        }
+        assert_eq!(p.cancelled.len(), CANCELLED_TOKENS);
+        assert!(p.admit(Some("0")).is_ok(), "oldest forgotten");
+        assert!(p.admit(Some(&(CANCELLED_TOKENS + 9).to_string())).is_err());
+    }
+
+    #[test]
+    fn only_tokenless_stop_skips_a_cold_service() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let base = ["vitals", "control"];
+        let with = |rest: &[&str]| a(&[&base[..], rest].concat());
+        assert!(super::active_only(&with(&["stop-preview"])));
+        assert!(super::active_only(&with(&["stop-preview", ""])));
+        assert!(!super::active_only(&with(&["stop-preview", "tag"])));
+        assert!(!super::active_only(&with(&["stop-preview", "a\nb"])));
+        assert!(!super::active_only(&with(&["preview", "{}"])));
+    }
+
+    #[test]
+    fn tokens_are_optional_and_bounded() {
+        assert_eq!(token(None), Ok(None));
+        assert_eq!(token(Some("")), Ok(None));
+        assert_eq!(token(Some("m3k9-1x2")), Ok(Some("m3k9-1x2")));
+        assert!(token(Some(&"x".repeat(129))).is_err());
+        assert!(token(Some("a\nb")).is_err());
+    }
 }

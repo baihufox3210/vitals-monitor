@@ -1,16 +1,17 @@
 use crate::{
-    config::{Config, Metric},
+    config::{Config, Metric, Tile},
     frames::{FrameTail, GameProbe},
     gnumon::Gnumon,
+    hover::Hover,
     system::System,
 };
 use gtk::{
-    Application, DrawingArea, Grid, Label, Orientation, Window, WindowType, cairo, gdk,
+    Application, DrawingArea, Grid, Label, Orientation, Window, WindowType,
     glib::{self, ControlFlow, translate::ToGlibPtr},
     prelude::*,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     path::Path,
     rc::Rc,
@@ -35,9 +36,60 @@ unsafe extern "C" {
     fn gtk_layer_set_exclusive_zone(window: *mut gtk::ffi::GtkWindow, zone: libc::c_int);
 }
 
+type KeyboardSetter = unsafe extern "C" fn(*mut gtk::ffi::GtkWindow, libc::c_int);
+
+/// `gtk_layer_set_keyboard_mode` (0.6+) replaced the deprecated boolean call. Resolving both at
+/// runtime keeps the binary loadable against either gtk-layer-shell release.
+fn keyboard_setter() -> Option<KeyboardSetter> {
+    [
+        c"gtk_layer_set_keyboard_mode",
+        c"gtk_layer_set_keyboard_interactivity",
+    ]
+    .into_iter()
+    .find_map(|name| {
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!symbol.is_null())
+            .then(|| unsafe { std::mem::transmute::<*mut libc::c_void, KeyboardSetter>(symbol) })
+    })
+}
+
+/// The HUD never takes keyboard focus, whatever the compositor's default for layer surfaces.
+fn disable_keyboard(window: *mut gtk::ffi::GtkWindow) {
+    if let Some(set) = keyboard_setter() {
+        // Both take an int-sized value where 0 means no keyboard (KEYBOARD_MODE_NONE / FALSE).
+        unsafe { set(window, 0) };
+    }
+}
+
 type History = Rc<RefCell<VecDeque<(Instant, f64, f64)>>>;
 const SPAN: Duration = Duration::from_secs(30);
-const HOVER_RIM: i32 = 48;
+
+/// Everything `rebuild` turns into widgets or surface geometry.
+#[derive(PartialEq)]
+struct Layout {
+    tiles: Vec<Tile>,
+    columns: u32,
+    width: i32,
+    x: i32,
+    y: i32,
+    corner: u32,
+    // A stylesheet change can shrink the HUD, which needs the resize that `rebuild` requests.
+    css: String,
+}
+
+impl Layout {
+    fn of(config: &Config) -> Self {
+        Self {
+            tiles: config.tiles.clone(),
+            columns: config.columns,
+            width: config.width,
+            x: config.x,
+            y: config.y,
+            corner: config.corner,
+            css: config.css.clone(),
+        }
+    }
+}
 
 pub struct Overlay {
     window: Window,
@@ -56,8 +108,9 @@ pub struct Overlay {
     last_system: Option<Instant>,
     preview: bool,
     sampler: Option<glib::SourceId>,
-    input: Rc<Input>,
+    hover: Rc<Hover>,
     captured: Option<bool>,
+    built: Option<Layout>,
 }
 
 impl Overlay {
@@ -82,10 +135,11 @@ impl Overlay {
             gtk_layer_set_layer(ptr, 3);
             gtk_layer_set_exclusive_zone(ptr, 0);
         }
+        disable_keyboard(window.to_glib_none().0);
         let content = gtk::Box::new(Orientation::Vertical, 0);
         content.style_context().add_class("hud");
         window.add(&content);
-        let input = setup_input(&window, &content, config.hover_hide);
+        let hover = Hover::attach(&window, &content, config.hover_hide);
         let overlay = Rc::new(RefCell::new(Self {
             window,
             content,
@@ -103,8 +157,9 @@ impl Overlay {
             last_system: None,
             preview: false,
             sampler: None,
-            input,
+            hover,
             captured: None,
+            built: None,
         }));
 
         let weak = Rc::downgrade(&overlay);
@@ -129,9 +184,14 @@ impl Overlay {
             if hud.config.gnumon != config.gnumon {
                 hud.gnumon.stop();
             }
+            let layout = Layout::of(&config);
             hud.config = config;
             hud.last_system = None;
-            hud.rebuild();
+            if hud.built.as_ref() != Some(&layout) {
+                hud.rebuild();
+                hud.built = Some(layout);
+            }
+            hud.hover.set_enabled(hud.config.hover_hide);
         }
         Self::refresh(this);
     }
@@ -173,40 +233,53 @@ impl Overlay {
         let visible =
             hud.preview || (hud.config.overlay && (!hud.config.auto_show || pid.is_some()));
         if visible {
-            if !hud.window.is_visible() {
-                hud.window.show_all();
-            }
-            if hud.sampler.is_none() {
-                hud.sample();
-                let weak = Rc::downgrade(this);
-                hud.sampler = Some(glib::timeout_add_local(
-                    Duration::from_millis(250),
-                    move || {
-                        let Some(hud) = weak.upgrade() else {
-                            return ControlFlow::Break;
-                        };
-                        hud.borrow_mut().sample();
-                        ControlFlow::Continue
-                    },
-                ));
-            }
+            hud.show(this);
         } else {
-            let was_visible = hud.window.is_visible() || hud.sampler.is_some();
-            hud.window.hide();
-            if let Some(timer) = hud.sampler.take() {
-                timer.remove();
-            }
-            hud.gnumon.stop();
-            hud.system.release();
-            hud.tail = FrameTail::default();
-            hud.history.borrow_mut().clear();
-            hud.last_system = None;
-            if was_visible {
-                #[cfg(target_env = "gnu")]
-                unsafe {
-                    libc::malloc_trim(0);
-                }
-            }
+            hud.hide();
+        }
+    }
+
+    /// Maps the surface and starts sampling. Hover hiding only changes opacity and input, so it
+    /// never reaches this lifecycle.
+    fn show(&mut self, this: &Rc<RefCell<Self>>) {
+        if !self.window.is_visible() {
+            // `rebuild` already showed the content; avoid re-showing widgets `sample` hides.
+            self.window.show();
+        }
+        if self.sampler.is_none() {
+            self.sample();
+            let weak = Rc::downgrade(this);
+            self.sampler = Some(glib::timeout_add_local(
+                Duration::from_millis(250),
+                move || {
+                    let Some(hud) = weak.upgrade() else {
+                        return ControlFlow::Break;
+                    };
+                    hud.borrow_mut().sample();
+                    ControlFlow::Continue
+                },
+            ));
+        }
+    }
+
+    /// Unmaps the surface and releases sampling resources, once per visible period.
+    fn hide(&mut self) {
+        if !self.window.is_visible() && self.sampler.is_none() {
+            return;
+        }
+        self.window.hide();
+        if let Some(timer) = self.sampler.take() {
+            timer.remove();
+        }
+        self.gnumon.stop();
+        self.system.release();
+        self.tail = FrameTail::default();
+        self.history.borrow_mut().clear();
+        self.last_system = None;
+        self.captured = None;
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
         }
     }
 
@@ -232,7 +305,6 @@ impl Overlay {
             gtk_layer_set_margin(ptr, 2, if bottom { 0 } else { self.config.y });
             gtk_layer_set_margin(ptr, 3, if bottom { self.config.y } else { 0 });
         }
-        let rim = if self.config.hover_hide { HOVER_RIM } else { 0 };
         self.content.set_halign(if right {
             gtk::Align::End
         } else {
@@ -243,10 +315,6 @@ impl Overlay {
         } else {
             gtk::Align::Start
         });
-        self.content.set_margin_start(if right { rim } else { 0 });
-        self.content.set_margin_end(if right { 0 } else { rim });
-        self.content.set_margin_top(if bottom { rim } else { 0 });
-        self.content.set_margin_bottom(if bottom { 0 } else { rim });
         let header = gtk::Box::new(Orientation::Horizontal, 0);
         header.style_context().add_class("header");
         header.pack_start(
@@ -349,12 +417,9 @@ impl Overlay {
         }
         self.window.resize(1, 1);
         self.content.show_all();
-        self.sync_input();
-    }
-
-    fn sync_input(&self) {
-        self.input.enabled.set(self.config.hover_hide);
-        self.input.apply(&self.window);
+        // The new body gets its region from the next size-allocate, in the same commit as its
+        // first buffer; whatever was known about the pointer belonged to the old one.
+        self.hover.reset();
     }
 
     fn sample(&mut self) {
@@ -611,83 +676,43 @@ fn chart(history: History) -> DrawingArea {
     graph
 }
 
-struct Input {
-    content: glib::WeakRef<gtk::Box>,
-    enabled: Cell<bool>,
-    hidden: Cell<bool>,
-}
-impl Input {
-    fn bounds(&self, window: &Window) -> Option<cairo::RectangleInt> {
-        let content = self.content.upgrade()?;
-        let (x, y) = content.translate_coordinates(window, 0, 0)?;
-        Some(cairo::RectangleInt::new(
-            x,
-            y,
-            content.allocated_width(),
-            content.allocated_height(),
-        ))
-    }
-    fn apply(&self, window: &Window) {
-        let (Some(surface), Some(bounds), Some(content)) =
-            (window.window(), self.bounds(window), self.content.upgrade())
-        else {
-            return;
-        };
-        if !self.enabled.get() {
-            self.hidden.set(false);
-        }
-        let region = if !self.enabled.get() {
-            cairo::Region::create()
-        } else if self.hidden.get() {
-            let region = cairo::Region::create_rectangle(&cairo::RectangleInt::new(
-                0,
-                0,
-                window.allocated_width(),
-                window.allocated_height(),
-            ));
-            let _ = region.subtract_rectangle(&bounds);
-            region
-        } else {
-            cairo::Region::create_rectangle(&bounds)
-        };
-        surface.input_shape_combine_region(&region, 0, 0);
-        content.set_opacity(if self.hidden.get() { 0. } else { 1. });
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::Layout;
+    use crate::config::Config;
 
-fn setup_input(window: &Window, content: &gtk::Box, enabled: bool) -> Rc<Input> {
-    let state = Rc::new(Input {
-        content: content.downgrade(),
-        enabled: Cell::new(enabled),
-        hidden: Cell::new(false),
-    });
-    window.add_events(gdk::EventMask::ENTER_NOTIFY_MASK | gdk::EventMask::LEAVE_NOTIFY_MASK);
-    let input = Rc::clone(&state);
-    let crossing = move |window: &Window, event: &gdk::EventCrossing| {
-        if input.enabled.get() && event.detail() != gdk::NotifyType::Inferior {
-            let (x, y) = event.position();
-            if let Some(b) = input.bounds(window) {
-                input.hidden.set(
-                    x >= f64::from(b.x())
-                        && y >= f64::from(b.y())
-                        && x < f64::from(b.x() + b.width())
-                        && y < f64::from(b.y() + b.height()),
-                );
-            }
-            input.apply(window);
-        }
-        glib::Propagation::Proceed
-    };
-    window.connect_enter_notify_event(crossing.clone());
-    window.connect_leave_notify_event(crossing);
-    let input = Rc::clone(&state);
-    let weak_window = window.downgrade();
-    content.connect_size_allocate(move |_, _| {
-        if let Some(window) = weak_window.upgrade() {
-            input.apply(&window);
-        }
-    });
-    let input = Rc::clone(&state);
-    window.connect_map(move |window| input.apply(window));
-    state
+    #[test]
+    fn only_layout_changes_rebuild_the_body() {
+        let base = Config::parse(br#"{"timing_path":""}"#).unwrap();
+        let same = |edit: fn(&mut Config)| {
+            let mut next = base.clone();
+            edit(&mut next);
+            Layout::of(&base) == Layout::of(&next)
+        };
+        // Preview toggles hover hiding and the sources; neither touches widgets or geometry.
+        assert!(same(|c| c.hover_hide = !c.hover_hide));
+        assert!(same(|c| c.overlay = !c.overlay));
+        assert!(same(|c| c.target = "Other.exe".into()));
+        assert!(!same(|c| c.tiles[0].enabled = !c.tiles[0].enabled));
+        assert!(!same(|c| c.tiles[0].fields[0].enabled = false));
+        assert!(!same(|c| c.tiles.swap(0, 1)));
+        assert!(!same(|c| c.corner = 3));
+        assert!(!same(|c| c.x += 1));
+        assert!(!same(|c| c.width += 1));
+        assert!(!same(|c| c.columns = 2));
+        assert!(!same(|c| c.css = ".hud { padding: 0; }".into()));
+    }
+
+    #[test]
+    fn keyboard_interactivity_can_be_disabled() {
+        // The test binary does not reference layer-shell, so load it as the real binary would.
+        let library = unsafe {
+            libc::dlopen(
+                c"libgtk-layer-shell.so.0".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_GLOBAL,
+            )
+        };
+        assert!(!library.is_null(), "gtk-layer-shell is a build dependency");
+        assert!(super::keyboard_setter().is_some());
+    }
 }

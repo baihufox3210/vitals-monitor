@@ -264,16 +264,54 @@ impl GpuSnapshot {
     }
 }
 
+/// Kills a helper process without letting `waitpid` block the GTK thread. A worker stuck in an
+/// uninterruptible driver call only dies once the call returns, so reaping moves to a thread then.
+pub fn reap(mut child: Child) {
+    let _ = child.kill();
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    // If no thread can be spawned, dropping the handle leaves a zombie rather than a frozen HUD.
+    let _ = std::thread::Builder::new()
+        .name("vitals-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+/// NVML calls can stall for seconds when the driver is busy or the GPU is lost.
+const NVML_REPLY_TIMEOUT: Duration = Duration::from_secs(4);
+
 #[derive(Default)]
 struct NvmlClient {
     child: Option<Child>,
     buf: Vec<u8>,
     latest: Option<(Instant, GpuSnapshot)>,
     retry: Option<Instant>,
+    /// When the one outstanding request was written. Requests never queue behind a slow worker,
+    /// so the pipe cannot fill and every reply is fresh.
+    pending: Option<Instant>,
+}
+
+fn spawn_worker() -> io::Result<Child> {
+    Command::new(std::env::current_exe()?)
+        .arg("--nvml")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 impl NvmlClient {
     fn sample(&mut self, active: bool) -> Option<GpuSnapshot> {
+        self.sample_with(active, spawn_worker)
+    }
+
+    fn sample_with(
+        &mut self,
+        active: bool,
+        spawn: impl FnOnce() -> io::Result<Child>,
+    ) -> Option<GpuSnapshot> {
         if !active {
             self.stop();
             return None;
@@ -287,31 +325,26 @@ impl NvmlClient {
         }
         if self.child.is_none() && self.retry.is_none_or(|t| Instant::now() >= t) {
             self.retry = Some(Instant::now() + Duration::from_secs(15));
-            if let Ok(exe) = std::env::current_exe()
-                && let Ok(mut child) = Command::new(exe)
-                    .arg("--nvml")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-            {
-                if let Some(fd) = child.stdout.as_ref().map(AsRawFd::as_raw_fd)
-                    && unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                } else {
+            if let Ok(child) = spawn() {
+                // Both pipe ends stay non-blocking: a stalled worker must never stall GTK.
+                let nonblocking = [
+                    child.stdin.as_ref().map(AsRawFd::as_raw_fd),
+                    child.stdout.as_ref().map(AsRawFd::as_raw_fd),
+                ]
+                .into_iter()
+                .all(|fd| {
+                    fd.is_some_and(|fd| unsafe {
+                        libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) != -1
+                    })
+                });
+                if nonblocking {
                     self.child = Some(child);
+                } else {
+                    reap(child);
                 }
             }
         }
         let child = self.child.as_mut()?;
-        if let Some(stdin) = child.stdin.as_mut()
-            && stdin.write_all(b"\n").is_err()
-        {
-            self.stop();
-            return None;
-        }
         if let Some(stdout) = child.stdout.as_mut() {
             let mut chunk = [0u8; 1024];
             loop {
@@ -342,6 +375,22 @@ impl NvmlClient {
                 }
             }
             self.buf.drain(..=end);
+            self.pending = None;
+        }
+        match self.pending {
+            Some(sent) if sent.elapsed() > NVML_REPLY_TIMEOUT => {
+                // Hung worker: replace it after the normal retry delay.
+                self.stop();
+                return None;
+            }
+            Some(_) => {}
+            None => match self.child.as_mut()?.stdin.as_mut()?.write(b"\n") {
+                Ok(1) => self.pending = Some(Instant::now()),
+                Ok(_) | Err(_) => {
+                    self.stop();
+                    return None;
+                }
+            },
         }
         self.latest
             .filter(|(t, _)| t.elapsed() <= Duration::from_secs(5))
@@ -351,11 +400,11 @@ impl NvmlClient {
     fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
             drop(child.stdin.take());
-            let _ = child.kill();
-            let _ = child.wait();
+            reap(child);
         }
         self.buf.clear();
         self.latest = None;
+        self.pending = None;
     }
 }
 
@@ -871,5 +920,73 @@ impl System {
         });
         self.net_prev = Some((now, rx_total, tx_total));
         out.filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NVML_REPLY_TIMEOUT, NvmlClient};
+    use std::{
+        io,
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    fn worker(script: &str) -> impl FnOnce() -> io::Result<Child> {
+        move || {
+            Command::new("sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        }
+    }
+
+    #[test]
+    fn nvml_keeps_one_request_in_flight_and_reads_replies() {
+        let mut client = NvmlClient::default();
+        let echo =
+            "while read -r _; do echo '40 5 61 1800 9000 120000 33 1073741824 8589934592'; done";
+        assert!(client.sample_with(true, worker(echo)).is_none());
+        let first = client.pending.expect("request written");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let snapshot = loop {
+            if let Some(snapshot) = client.sample_with(true, worker(echo)) {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "worker reply never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(snapshot.util, Some(40));
+        assert_eq!(snapshot.vram_total, Some(8589934592));
+        assert!(client.pending.is_some_and(|next| next >= first));
+        client.stop();
+    }
+
+    #[test]
+    fn nvml_never_queues_behind_a_silent_worker_and_replaces_it() {
+        let mut client = NvmlClient::default();
+        // Reads nothing and answers nothing, like a worker stuck inside the driver.
+        let silent = "exec sleep 30";
+        assert!(client.sample_with(true, worker(silent)).is_none());
+        let sent = client.pending.expect("first request written");
+        for _ in 0..3 {
+            assert!(client.sample_with(true, worker(silent)).is_none());
+            assert_eq!(
+                client.pending,
+                Some(sent),
+                "no second request while one is pending"
+            );
+        }
+        client.pending = Some(Instant::now() - NVML_REPLY_TIMEOUT - Duration::from_millis(1));
+        let started = Instant::now();
+        assert!(client.sample_with(true, worker(silent)).is_none());
+        assert!(client.child.is_none(), "hung worker dropped");
+        assert!(client.pending.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reaping must not block"
+        );
     }
 }

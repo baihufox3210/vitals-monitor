@@ -101,6 +101,8 @@ systemctl --user daemon-reload
 
 Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.config/vitals-monitor/settings.json`). Use the DMS dashboard or GTK settings window to choose the target process, data sources and metrics. The default NGX log search targets Wuthering Waves; other games may require a custom source.
 
+By default the HUD hides while your pointer is over it, so clicks reach the game. If you turn off hover hiding, the overlay stays visible and remains click-through at all times. Automatic game detection works for Wine and Proton games and for native games launched through Steam. For any other game, set the target process manually.
+
 ## Development
 
 ```bash

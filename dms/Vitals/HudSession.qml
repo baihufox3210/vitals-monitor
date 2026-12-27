@@ -17,6 +17,11 @@ Item {
     property bool dirty: false
     property bool failed: false
     property string message: ""
+    // Opaque preview owner sent to the service. It stays the same across preview updates and is
+    // replaced after a stop or apply, so a late stop from this page can never close a newer preview.
+    property string previewToken: ""
+    property string requestToken: ""
+    property bool closing: false
     readonly property bool busy: operation !== ""
     readonly property ListModel blacklist: ListModel {}
 
@@ -66,8 +71,12 @@ Item {
         });
     }
 
+    function newToken() {
+        return Date.now().toString(36) + "-" + Math.floor(Math.random() * 0x7fffffff).toString(36);
+    }
+
     function run(op) {
-        if (busy || (op !== "read" && !draft) || (op === "read" && draft))
+        if (closing || busy || (op !== "read" && !draft) || (op === "read" && draft))
             return;
         if ((op === "apply" || op === "preview") && !draft.target.trim()) {
             targetRequired();
@@ -80,10 +89,15 @@ Item {
         operation = op;
         // env also gives us an exit code and stderr when the installed binary is missing.
         const args = ["/usr/bin/env", executable];
+        if (op === "preview" && !previewToken)
+            previewToken = newToken();
+        requestToken = op === "preview" || op === "stop-preview" ? previewToken : "";
         if (op === "read")
             args.push("--read-config");
         else if (op === "stop-preview")
-            args.push("--control", op);
+            args.push("--control", op, requestToken);
+        else if (op === "preview")
+            args.push("--control", op, JSON.stringify(snapshot()), requestToken);
         else
             args.push("--control", op, JSON.stringify(snapshot()));
         request.command = args;
@@ -91,10 +105,17 @@ Item {
     }
 
     function finish(code, status) {
+        if (closing)
+            return;
         const op = operation;
+        const token = requestToken;
+        requestToken = "";
         failed = code !== 0 || status !== 0;
         if (failed) {
             message = code === 127 ? "找不到 Vitals Monitor，請確認已安裝至 ~/.local/bin/vitals-monitor。" : requestError.text.trim() || "Vitals Monitor 指令執行失敗。";
+            // A first preview that failed owns nothing; start the next attempt with a fresh owner.
+            if (op === "preview" && !preview && token === previewToken)
+                previewToken = "";
         } else if (op === "read") {
             try {
                 const data = JSON.parse(requestOutput.text);
@@ -113,6 +134,9 @@ Item {
             }
         } else {
             preview = op === "preview";
+            // Apply ends any preview in the service; a stop ended the one this token owned.
+            if (op === "apply" || (op === "stop-preview" && token === previewToken))
+                previewToken = "";
             if (op === "apply")
                 dirty = false;
             message = op === "apply" ? "設定已套用。" : op === "preview" ? "預覽中，尚未儲存。" : "預覽已關閉。";
@@ -139,9 +163,12 @@ Item {
             run("read");
     }
     Component.onDestruction: {
-        // Dash may unload the tab before its stop request returns.
+        closing = true;
+        // Dash may unload the tab while a request is in flight. This stop can reach the service
+        // before that request; the token makes the service refuse the late preview, and leaves a
+        // preview from a reopened page (which has a new token) alone.
         if (preview || operation === "preview")
-            Quickshell.execDetached([executable, "--control", "stop-preview"]);
+            Quickshell.execDetached([executable, "--control", "stop-preview", previewToken]);
     }
 
     Process {

@@ -113,7 +113,7 @@ pub struct Field {
     pub enabled: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tile {
     pub metric: Metric,
     pub enabled: bool,
@@ -168,7 +168,9 @@ pub struct BlacklistEntry {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
+// Missing fields come from `base`, which skips the Steam library scan; `parse` only runs that scan
+// when the timing path is actually absent, so an apply or preview never touches library disks.
+#[serde(default = "Config::base")]
 pub struct Config {
     pub tiles: Vec<Tile>,
     pub columns: u32,
@@ -182,6 +184,8 @@ pub struct Config {
     pub auto_detect: bool,
     pub css: String,
     pub target: String,
+    // Only a missing key scans; an explicit "" is kept as the user's choice.
+    #[serde(default = "discover_timing")]
     pub timing_path: String,
     pub gnumon: String,
     #[serde(default)]
@@ -190,6 +194,15 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        Self {
+            timing_path: discover_timing(),
+            ..Self::base()
+        }
+    }
+}
+
+impl Config {
+    fn base() -> Self {
         Self {
             tiles: Metric::ALL
                 .into_iter()
@@ -206,7 +219,7 @@ impl Default for Config {
             auto_detect: false,
             css: String::new(),
             target: "Client-Win64-Shipping.exe".into(),
-            timing_path: discover_timing(),
+            timing_path: String::new(),
             gnumon: env::var("HOME")
                 .map(|home| format!("{home}/gnumon/build/gnumon-cli"))
                 .unwrap_or_default(),
@@ -216,6 +229,8 @@ impl Default for Config {
 }
 
 fn discover_timing() -> String {
+    #[cfg(test)]
+    tests::DISCOVERIES.with(|n| n.set(n.get() + 1));
     let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
     let data = env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
@@ -340,8 +355,40 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{Config, Metric};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub static DISCOVERIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn parse_scans_steam_libraries_only_for_a_missing_timing_path() {
+        let before = DISCOVERIES.with(Cell::get);
+        let cfg = Config::parse(br#"{"timing_path":"/tmp/t","width":300}"#).unwrap();
+        assert_eq!(DISCOVERIES.with(Cell::get), before);
+        assert_eq!(cfg.timing_path, "/tmp/t");
+        assert_eq!(cfg.width, 300);
+        assert_eq!(cfg.target, "Client-Win64-Shipping.exe");
+        assert!(cfg.hover_hide);
+
+        let parsed = Config::parse(b"{}").unwrap();
+        assert_eq!(DISCOVERIES.with(Cell::get), before + 1);
+        let default = Config::default();
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            serde_json::to_value(&default).unwrap(),
+            "an empty document still means the defaults"
+        );
+
+        let before = DISCOVERIES.with(Cell::get);
+        let explicit = Config::parse(br#"{"timing_path":""}"#).unwrap();
+        assert_eq!(DISCOVERIES.with(Cell::get), before);
+        assert_eq!(explicit.timing_path, "");
+
+        assert!(Config::parse(br#"{"width":1,"width":2}"#).is_err());
+    }
 
     #[test]
     fn normalizes_fields_on_legacy_config() {

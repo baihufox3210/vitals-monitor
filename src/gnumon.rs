@@ -36,7 +36,7 @@ impl Gnumon {
         }
         if self.child.is_none() && self.retry.is_none_or(|t| t <= Instant::now()) {
             self.retry = Some(Instant::now() + Duration::from_secs(2));
-            let mut child = Command::new(path)
+            let child = Command::new(path)
                 .args(["--pid", &pid.to_string(), "--output_stdout"])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -46,8 +46,7 @@ impl Gnumon {
             let fd = child.stdout.as_ref()?.as_raw_fd();
             // ChildStdout owns this descriptor. Read without blocking the GTK event loop.
             if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::system::reap(child);
                 return None;
             }
             self.pid = Some(pid);
@@ -93,9 +92,8 @@ impl Gnumon {
     }
 
     pub fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            crate::system::reap(child);
         }
         self.pid = None;
         self.latest = None;
