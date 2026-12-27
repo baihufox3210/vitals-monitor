@@ -104,5 +104,5 @@ jobs:
         run: |
           set -euo pipefail
           package=vitals-monitor-x86_64.pkg.tar.zst
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
             "$package" "$package.sig" "$package.sha256" vitals-monitor-signing-key.asc
