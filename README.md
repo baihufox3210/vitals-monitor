@@ -38,12 +38,27 @@ Frame metrics depend on available NGX logs or GNUMON capture data. The Sources p
 
 ### Arch Linux (x86_64)
 
-Install the prebuilt package from the latest [GitHub Release](https://github.com/baihufox3210/vitals-monitor/releases):
+For a signed [GitHub Release](https://github.com/baihufox3210/vitals-monitor/releases), obtain the maintainer's full primary key fingerprint through an independent trusted channel. Set `ARCH_SIGNING_FINGERPRINT` to that fingerprint before running the following commands.
 
 ```bash
-curl -fL -o vitals-monitor-x86_64.pkg.tar.zst https://github.com/baihufox3210/vitals-monitor/releases/latest/download/vitals-monitor-x86_64.pkg.tar.zst
-sudo pacman -U ./vitals-monitor-x86_64.pkg.tar.zst
-```
+(
+  set -euo pipefail
+  : "${ARCH_SIGNING_FINGERPRINT:?Set the trusted signing key fingerprint first}"
+  [[ "$ARCH_SIGNING_FINGERPRINT" =~ ^[[:xdigit:]]{40}$ ]]
+  base=https://github.com/baihufox3210/vitals-monitor/releases/latest/download
+  pkg=vitals-monitor-x86_64.pkg.tar.zst
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work"
+  for asset in "$pkg" "$pkg.sig" vitals-monitor-signing-key.asc; do
+    curl -fL -o "$asset" "$base/$asset"
+  done
+  gpg --homedir "$work" --batch --import vitals-monitor-signing-key.asc
+  gpg --homedir "$work" --batch --export "$ARCH_SIGNING_FINGERPRINT" > trusted.gpg
+  test -s trusted.gpg
+  gpgv --keyring "$work/trusted.gpg" "$pkg.sig" "$pkg"
+  sudo pacman -U "./$pkg"
+)
 
 Then enable the user service:
 
