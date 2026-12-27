@@ -8,6 +8,7 @@ mod gpu;
 pub use gpu::gpu_devices;
 
 use std::{
+    collections::HashMap,
     ffi::{CString, c_char, c_void},
     fmt::Write as _,
     fs::{self, File},
@@ -331,6 +332,7 @@ pub fn reap(mut child: Child) {
 
 /// NVML calls can stall for seconds when the driver is busy or the GPU is lost.
 const NVML_REPLY_TIMEOUT: Duration = Duration::from_secs(4);
+const NVML_RETRY: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct NvmlClient {
@@ -374,53 +376,46 @@ impl NvmlClient {
             self.stop();
             return None;
         }
-        if self
-            .child
-            .as_mut()
-            .is_some_and(|c| c.try_wait().ok().flatten().is_some())
-        {
-            self.stop();
-        }
-        if self.child.is_none() && self.retry.is_none_or(|t| Instant::now() >= t) {
-            self.retry = Some(Instant::now() + Duration::from_secs(15));
-            if let Ok(child) = spawn() {
-                // Both pipe ends stay non-blocking: a stalled worker must never stall GTK.
-                let nonblocking = [
-                    child.stdin.as_ref().map(AsRawFd::as_raw_fd),
-                    child.stdout.as_ref().map(AsRawFd::as_raw_fd),
-                ]
-                .into_iter()
-                .all(|fd| {
-                    fd.is_some_and(|fd| unsafe {
-                        libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) != -1
-                    })
-                });
-                if nonblocking {
-                    self.child = Some(child);
-                } else {
-                    reap(child);
-                }
+        if let Some(child) = &mut self.child {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return self.failed();
             }
+        } else {
+            if self.retry.is_some_and(|t| Instant::now() < t) {
+                return None;
+            }
+            let Ok(child) = spawn() else {
+                return self.failed();
+            };
+            // Both pipe ends stay non-blocking: a stalled worker must never stall GTK.
+            let nonblocking = [
+                child.stdin.as_ref().map(AsRawFd::as_raw_fd),
+                child.stdout.as_ref().map(AsRawFd::as_raw_fd),
+            ]
+            .into_iter()
+            .all(|fd| {
+                fd.is_some_and(|fd| unsafe {
+                    libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) != -1
+                })
+            });
+            self.child = Some(child);
+            if !nonblocking {
+                return self.failed();
+            }
+            self.retry = None;
         }
         let child = self.child.as_mut()?;
         if let Some(stdout) = child.stdout.as_mut() {
             let mut chunk = [0u8; 1024];
             loop {
                 match stdout.read(&mut chunk) {
-                    Ok(0) => {
-                        self.stop();
-                        return None;
-                    }
+                    Ok(0) => return self.failed(),
                     Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        self.stop();
-                        return None;
-                    }
+                    Err(_) => return self.failed(),
                 }
                 if self.buf.len() > 8192 {
-                    self.buf.clear();
-                    break;
+                    return self.failed();
                 }
             }
         }
@@ -438,21 +433,25 @@ impl NvmlClient {
         match self.pending {
             Some(sent) if sent.elapsed() > NVML_REPLY_TIMEOUT => {
                 // Hung worker: replace it after the normal retry delay.
-                self.stop();
-                return None;
+                return self.failed();
             }
             Some(_) => {}
             None => match self.child.as_mut()?.stdin.as_mut()?.write(b"\n") {
                 Ok(1) => self.pending = Some(Instant::now()),
-                Ok(_) | Err(_) => {
-                    self.stop();
-                    return None;
-                }
+                Ok(_) | Err(_) => return self.failed(),
             },
         }
         self.latest
             .filter(|(t, _)| t.elapsed() <= Duration::from_secs(5))
             .map(|(_, snap)| snap)
+    }
+
+    // Back off from the failure, not from startup. A healthy worker can be switched or
+    // restarted immediately even when its previous lifetime was shorter than NVML_RETRY.
+    fn failed(&mut self) -> Option<GpuSnapshot> {
+        self.stop();
+        self.retry = Some(Instant::now() + NVML_RETRY);
+        None
     }
 
     fn stop(&mut self) {
@@ -463,6 +462,7 @@ impl NvmlClient {
         self.buf.clear();
         self.latest = None;
         self.pending = None;
+        self.retry = None;
     }
 }
 
@@ -551,53 +551,86 @@ fn ram(buf: &mut String, show_used: bool, show_swap: bool) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn cpu_sensor() -> Option<PathBuf> {
-    fs::read_dir("/sys/class/hwmon")
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find_map(|path| {
-            let name = fs::read_to_string(path.join("name")).ok()?;
-            matches!(name.trim(), "k10temp" | "coretemp" | "zenpower")
-                .then(|| path.join("temp1_input"))
-        })
+// Refresh even empty discoveries. A sensor or interface absent at startup can appear later.
+const DEVICE_RESCAN: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct Discovery<T>(Option<(Instant, T)>);
+
+impl<T> Discovery<T> {
+    fn get(&mut self, now: Instant, discover: impl FnOnce() -> T) -> &T {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= DEVICE_RESCAN)
+        {
+            self.0 = None;
+        }
+        &self.0.get_or_insert_with(|| (now, discover())).1
+    }
 }
 
-fn nvme_sensors() -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            let name = fs::read_to_string(path.join("name")).ok()?;
-            (name.trim() == "nvme").then(|| path.join("temp1_input"))
-        })
-        .collect()
+#[derive(Default)]
+struct Sensors {
+    cpu: Option<PathBuf>,
+    nvmes: Vec<PathBuf>,
 }
 
-fn cpufreq_paths() -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let s = name.to_str()?;
-            let rest = s.strip_prefix("cpu")?;
-            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
+impl Sensors {
+    // Both temperature tiles use the same hwmon directory. Inspect its device names only once.
+    fn discover(root: &Path) -> Self {
+        let mut sensors = Self::default();
+        let Ok(entries) = fs::read_dir(root) else {
+            return sensors;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(name) = fs::read_to_string(dir.join("name")) else {
+                continue;
+            };
+            match name.trim() {
+                "k10temp" | "coretemp" | "zenpower" if sensors.cpu.is_none() => {
+                    sensors.cpu = Some(dir.join("temp1_input"));
+                }
+                "nvme" => sensors.nvmes.push(dir.join("temp1_input")),
+                _ => {}
             }
-            let p = e.path().join("cpufreq/scaling_cur_freq");
-            p.exists().then_some(p)
-        })
-        .collect()
+        }
+        sensors
+    }
 }
 
-fn physical_nics() -> Vec<String> {
-    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+fn cpufreq_paths(root: &Path) -> Vec<PathBuf> {
+    // Many CPUs can share a single policy. Read one frequency per policy on modern
+    // kernels and retain the per-CPU fallback for systems exposing only those paths.
+    for (dir, prefix, file) in [
+        (root.join("cpufreq"), "policy", "scaling_cur_freq"),
+        (root.to_owned(), "cpu", "cpufreq/scaling_cur_freq"),
+    ] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let paths: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let rest = name.to_str()?.strip_prefix(prefix)?;
+                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let path = entry.path().join(file);
+                path.exists().then_some(path)
+            })
+            .collect();
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    Vec::new()
+}
+
+fn physical_nics(root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     entries
@@ -609,6 +642,49 @@ fn physical_nics() -> Vec<String> {
                 .then(|| e.file_name().to_string_lossy().into_owned())
         })
         .collect()
+}
+
+/// Difference each interface separately. Adding a NIC with large lifetime counters must
+/// not create a traffic spike, and unplugging a NIC must not cancel another NIC's traffic.
+#[derive(Default)]
+struct Network {
+    previous: HashMap<String, (Instant, u64, u64)>,
+}
+
+impl Network {
+    fn rates(&mut self, text: &str, nics: &[String], now: Instant) -> Option<(f64, f64)> {
+        let mut rates = None;
+        for line in text.lines().skip(2) {
+            let Some((iface, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let iface = iface.trim();
+            if iface == "lo" || (!nics.is_empty() && !nics.iter().any(|n| n == iface)) {
+                continue;
+            }
+            let mut cols = rest.split_ascii_whitespace();
+            let Some(rx) = cols.next().and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
+            let Some(tx) = cols.nth(7).and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
+            let current = (now, rx, tx);
+            let Some(prev) = self.previous.get_mut(iface) else {
+                self.previous.insert(iface.to_owned(), current);
+                continue;
+            };
+            let (at, prev_rx, prev_tx) = std::mem::replace(prev, current);
+            let dt = now.duration_since(at).as_secs_f64();
+            if dt > 0.1 && rx >= prev_rx && tx >= prev_tx {
+                let (rx_rate, tx_rate) = rates.get_or_insert((0., 0.));
+                *rx_rate += (rx - prev_rx) as f64 / dt;
+                *tx_rate += (tx - prev_tx) as f64 / dt;
+            }
+        }
+        self.previous.retain(|_, (at, _, _)| *at == now);
+        rates
+    }
 }
 
 fn format_rate(bytes_per_sec: f64) -> String {
@@ -635,25 +711,34 @@ fn format_uptime(secs: u64) -> String {
 #[derive(Default)]
 pub struct System {
     gpu: gpu::GpuMonitor,
+    game_generation: u64,
     ticks: Option<(u64, u64)>,
-    sensor: Option<Option<PathBuf>>,
-    nvmes: Option<Vec<PathBuf>>,
-    cpufreqs: Option<Vec<PathBuf>>,
-    nics: Option<Vec<String>>,
+    sensors: Discovery<Sensors>,
+    cpufreqs: Discovery<Vec<PathBuf>>,
+    nics: Discovery<Vec<String>>,
     proc_prev: Option<(u32, u64, u64)>,
     io_prev: Option<(u32, Instant, u64, u64)>,
-    net_prev: Option<(Instant, u64, u64)>,
+    network: Network,
     buf: String,
     path_buf: String,
 }
 
 impl System {
+    /// Discard process deltas and mark pending GPU replies as referring to an old game.
+    pub fn game_changed(&mut self) {
+        self.game_generation = self.game_generation.wrapping_add(1);
+        self.proc_prev = None;
+        self.io_prev = None;
+    }
+
     pub fn release(&mut self) {
         self.gpu.stop();
         self.ticks = None;
-        self.proc_prev = None;
-        self.io_prev = None;
-        self.net_prev = None;
+        self.game_changed();
+        self.network.previous.clear();
+        self.sensors = Discovery::default();
+        self.cpufreqs = Discovery::default();
+        self.nics = Discovery::default();
         if self.buf.capacity() > 16384 {
             self.buf = String::new();
         }
@@ -675,6 +760,7 @@ impl System {
         let wants_vram = config.wants(Metric::Vram);
         let request = gpu::Request {
             pid,
+            generation: self.game_generation,
             want_util: config.wants_field(Metric::Gpu, "util"),
         };
         let snap = self.gpu.sample(wants_gpu || wants_vram, request);
@@ -734,15 +820,20 @@ impl System {
                 self.ticks = None;
             }
             if cpu_temp {
-                let sensor_path = self.sensor.get_or_insert_with(cpu_sensor).clone();
-                let temp = sensor_path
+                let sensors = self.sensors.get(Instant::now(), || {
+                    Sensors::discover(Path::new("/sys/class/hwmon"))
+                });
+                let temp = sensors
+                    .cpu
                     .as_deref()
                     .and_then(|p| numeric(p, &mut self.buf))
                     .map_or("--°C".into(), |v| format!("{}°C", (v + 500) / 1000));
                 push_part(&mut out, |s| s.push_str(&temp));
             }
             if cpu_clock {
-                let freqs = self.cpufreqs.get_or_insert_with(cpufreq_paths);
+                let freqs = self.cpufreqs.get(Instant::now(), || {
+                    cpufreq_paths(Path::new("/sys/devices/system/cpu"))
+                });
                 let mut max_khz = 0_u64;
                 for path in freqs.iter() {
                     if let Some(khz) = numeric(path, &mut self.buf) {
@@ -782,7 +873,7 @@ impl System {
                 self.sample_network(config).unwrap_or_else(|| "--".into()),
             );
         } else {
-            self.net_prev = None;
+            self.network.previous.clear();
         }
     }
 
@@ -916,9 +1007,11 @@ impl System {
         }
 
         if want_temp {
-            let nvmes = self.nvmes.get_or_insert_with(nvme_sensors);
+            let sensors = self.sensors.get(Instant::now(), || {
+                Sensors::discover(Path::new("/sys/class/hwmon"))
+            });
             let mut max_temp = 0_u64;
-            for path in nvmes.iter() {
+            for path in &sensors.nvmes {
                 if let Some(t) = numeric(path, &mut self.buf) {
                     max_temp = max_temp.max(t);
                 }
@@ -937,65 +1030,37 @@ impl System {
         let want_rx = config.wants_field(Metric::Network, "rx");
         let want_tx = config.wants_field(Metric::Network, "tx");
         if !want_rx && !want_tx {
-            self.net_prev = None;
+            self.network.previous.clear();
             return None;
         }
-        let nics = self.nics.get_or_insert_with(physical_nics);
-        read_into("/proc/net/dev", &mut self.buf)?;
-        let (mut rx_total, mut tx_total) = (0_u64, 0_u64);
-        for line in self.buf.lines().skip(2) {
-            let Some((iface, rest)) = line.split_once(':') else {
-                continue;
-            };
-            let iface = iface.trim();
-            if nics.is_empty() {
-                if iface == "lo" {
-                    continue;
-                }
-            } else if !nics.iter().any(|n| n == iface) {
-                continue;
-            }
-            let mut cols = rest.split_ascii_whitespace();
-            let Some(rx) = cols.next().and_then(|v| v.parse::<u64>().ok()) else {
-                continue;
-            };
-            let Some(tx) = cols.nth(7).and_then(|v| v.parse::<u64>().ok()) else {
-                continue;
-            };
-            rx_total = rx_total.saturating_add(rx);
-            tx_total = tx_total.saturating_add(tx);
-        }
-
-        let now = Instant::now();
-        let out = self.net_prev.and_then(|(prev_t, prev_rx, prev_tx)| {
-            let dt = now.duration_since(prev_t).as_secs_f64();
-            (dt > 0.1).then(|| {
-                let mut s = String::new();
-                if want_rx {
-                    let rx_rate = rx_total.saturating_sub(prev_rx) as f64 / dt;
-                    push_part(&mut s, |out| {
-                        let _ = write!(out, "↓ {}", format_rate(rx_rate));
-                    });
-                }
-                if want_tx {
-                    let tx_rate = tx_total.saturating_sub(prev_tx) as f64 / dt;
-                    push_part(&mut s, |out| {
-                        let _ = write!(out, "↑ {}", format_rate(tx_rate));
-                    });
-                }
-                s
-            })
+        let nics = self.nics.get(Instant::now(), || {
+            physical_nics(Path::new("/sys/class/net"))
         });
-        self.net_prev = Some((now, rx_total, tx_total));
-        out.filter(|s| !s.is_empty())
+        read_into("/proc/net/dev", &mut self.buf)?;
+        let (rx_rate, tx_rate) = self.network.rates(&self.buf, nics, Instant::now())?;
+        let mut out = String::new();
+        if want_rx {
+            push_part(&mut out, |s| {
+                let _ = write!(s, "↓ {}", format_rate(rx_rate));
+            });
+        }
+        if want_tx {
+            push_part(&mut out, |s| {
+                let _ = write!(s, "↑ {}", format_rate(tx_rate));
+            });
+        }
+        Some(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuSnapshot, NVML_REPLY_TIMEOUT, NvmlClient, worker_command};
+    use super::{
+        DEVICE_RESCAN, Discovery, GpuSnapshot, NVML_REPLY_TIMEOUT, NVML_RETRY, Network, NvmlClient,
+        Sensors, System, cpufreq_paths, fixture::Tmp, physical_nics, worker_command,
+    };
     use std::{
-        io,
+        fs, io,
         process::{Child, Command, Stdio},
         time::{Duration, Instant},
     };
@@ -1105,9 +1170,132 @@ mod tests {
         assert!(client.sample_with(true, worker(silent)).is_none());
         assert!(client.child.is_none(), "hung worker dropped");
         assert!(client.pending.is_none());
+        assert!(client.retry.unwrap() >= started + NVML_RETRY);
+        client.sample_with(true, || panic!("timeout must delay retry"));
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "reaping must not block"
         );
+    }
+
+    #[test]
+    fn nvml_resume_after_normal_stop() {
+        let mut client = NvmlClient::default();
+        let answer =
+            "while read -r _; do echo '40 5 61 1800 9000 120000 33 1073741824 8589934592'; done";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.sample_with(true, worker(answer)).is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        client.sample_with(false, worker(answer));
+        client.sample_with(true, worker(answer));
+        assert!(
+            client.pending.is_some(),
+            "a healthy restart inherited the retry delay"
+        );
+    }
+
+    #[test]
+    fn nvml_failed_launch_and_unexpected_exit_back_off_from_failure() {
+        let mut client = NvmlClient::default();
+        let before = Instant::now();
+        client.sample_with(true, || Err(io::Error::other("launch failed")));
+        assert!(client.retry.unwrap() >= before + NVML_RETRY);
+        client.sample_with(true, || panic!("premature retry after failed launch"));
+        client.retry = Some(Instant::now());
+        client.sample_with(true, worker("exec sleep 30"));
+        assert!(client.retry.is_none());
+        let child = client.child.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let before_exit = Instant::now();
+        client.sample_with(true, || panic!("premature retry after exit"));
+        assert!(client.retry.unwrap() >= before_exit + NVML_RETRY);
+        assert!(client.child.is_none());
+        client.sample_with(true, || panic!("backoff lost"));
+    }
+
+    #[test]
+    fn sensor_cache_discovers_added_and_removed_devices_after_expiry() {
+        let tmp = Tmp::new();
+        let mut cache = Discovery::default();
+        let now = Instant::now();
+        let discover = || Sensors::discover(tmp.path());
+        assert!(cache.get(now, discover).cpu.is_none());
+        tmp.write("hwmon0/name", "k10temp\n");
+        tmp.write("hwmon1/name", "nvme\n");
+        tmp.write("hwmon2/name", "amdgpu\n");
+        assert!(
+            cache
+                .get(now + Duration::from_secs(1), || panic!("rescan too early"))
+                .nvmes
+                .is_empty()
+        );
+        let found = cache.get(now + DEVICE_RESCAN, discover);
+        assert_eq!(found.cpu, Some(tmp.path().join("hwmon0/temp1_input")));
+        assert_eq!(found.nvmes, [tmp.path().join("hwmon1/temp1_input")]);
+        fs::remove_dir_all(tmp.path().join("hwmon1")).unwrap();
+        assert!(
+            cache
+                .get(now + DEVICE_RESCAN * 2, discover)
+                .nvmes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn clock_policies_are_deduplicated_and_nic_refresh_drops_unplugged_devices() {
+        let tmp = Tmp::new();
+        tmp.write("cpufreq/policy0/scaling_cur_freq", "3400000\n");
+        tmp.symlink("../cpufreq/policy0", "cpu0/cpufreq");
+        tmp.symlink("../cpufreq/policy0", "cpu1/cpufreq");
+        tmp.write("cpuX/cpufreq/scaling_cur_freq", "9999999\n");
+        tmp.write("net/eth0/device", "");
+        tmp.write("net/vpn0/statistics", "");
+        let start = Instant::now();
+        let mut sys = System::default();
+        let freqs = || cpufreq_paths(tmp.path());
+        let nics = || physical_nics(&tmp.path().join("net"));
+        assert_eq!(sys.cpufreqs.get(start, freqs).len(), 1);
+        assert_eq!(sys.nics.get(start, nics), &["eth0"]);
+        tmp.write("cpufreq/policy2/scaling_cur_freq", "4300000\n");
+        fs::remove_dir_all(tmp.path().join("net/eth0")).unwrap();
+        tmp.write("net/wlan0/device", "");
+        assert_eq!(sys.cpufreqs.get(start + DEVICE_RESCAN, freqs).len(), 2);
+        assert_eq!(sys.nics.get(start + DEVICE_RESCAN, nics), &["wlan0"]);
+        sys.release();
+        assert!(sys.cpufreqs.0.is_none() && sys.nics.0.is_none());
+        fs::remove_dir_all(tmp.path().join("cpufreq")).unwrap();
+        tmp.write("cpu2/cpufreq/scaling_cur_freq", "4300000\n");
+        assert_eq!(freqs(), [tmp.path().join("cpu2/cpufreq/scaling_cur_freq")]);
+    }
+
+    #[test]
+    fn per_nic_rates_dont_spike_on_hotplug_or_wrap() {
+        let mut net = Network::default();
+        let start = Instant::now();
+        let names = ["eth0".to_owned(), "wlan0".to_owned()];
+        let mut sample = |t: u64, eth: u64, wlan: Option<u64>| {
+            let line =
+                |iface: &str, rx: u64| format!(" {iface}: {rx} 0 0 0 0 0 0 0 {} 0\n", rx * 2);
+            let mut text = format!(
+                "rx\ntx\n{}{}{}",
+                line("lo", t * 1000),
+                line("vpn0", t * 1000),
+                line("eth0", eth)
+            );
+            if let Some(rx) = wlan {
+                text.push_str(&line("wlan0", rx));
+            }
+            net.rates(&text, &names, start + Duration::from_secs(t))
+        };
+        assert_eq!(sample(0, 100, None), None);
+        assert_eq!(sample(1, 120, Some(10_000)), Some((20., 40.)));
+        assert_eq!(sample(2, 125, Some(10_010)), Some((15., 30.)));
+        assert_eq!(sample(3, 150, None), Some((25., 50.)));
+        assert_eq!(sample(4, 152, Some(30_000)), Some((2., 4.)));
+        assert_eq!(sample(5, 2, Some(30_001)), Some((1., 2.)));
+        assert_eq!(sample(6, 3, Some(30_002)), Some((2., 4.)));
     }
 }

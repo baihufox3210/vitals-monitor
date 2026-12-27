@@ -108,7 +108,7 @@ impl RenderUsage {
         }
     }
 
-    fn reset(&mut self, pid: Option<u32>) {
+    pub(super) fn reset(&mut self, pid: Option<u32>) {
         self.pid = pid;
         self.fds.clear();
         self.scanned = None;
@@ -135,7 +135,7 @@ impl RenderUsage {
             self.stale = false;
         }
         let mut current = HashMap::new();
-        for &fd in &self.fds.clone() {
+        for &fd in &self.fds {
             let path = proc_root.join(format!("{pid}/fdinfo/{fd}"));
             let Some(info) = read_limited(&path, &mut self.buf).map(|()| parse(&self.buf)) else {
                 self.stale = true;

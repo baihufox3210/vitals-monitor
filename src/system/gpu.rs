@@ -11,7 +11,7 @@
 //! Sysfs reads of a GPU can block inside the driver (resets, power transitions), so AMD/Intel are
 //! sampled on a helper thread that the GTK thread never waits for.
 
-use super::{GpuSnapshot, NvmlClient, fdinfo::RenderUsage};
+use super::{DEVICE_RESCAN, Discovery, GpuSnapshot, NvmlClient, fdinfo::RenderUsage};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -71,7 +71,7 @@ pub struct GpuChoice {
     pub pci: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuDevice {
     pub choice: GpuChoice,
     #[allow(dead_code)] // diagnostic; asserted by tests
@@ -278,7 +278,7 @@ pub fn gpu_devices() -> Vec<GpuChoice> {
         .collect()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     /// NVML. `pci: None` is the legacy "device index 0".
     Nvml {
@@ -343,6 +343,28 @@ fn find_hwmon(dev_dir: &Path) -> Option<PathBuf> {
         .min()
 }
 
+// A driver rebind can renumber hwmon without changing the PCI address or DRM node.
+#[derive(Default)]
+struct Hwmon {
+    path: Option<PathBuf>,
+    rescan_at: Option<Instant>,
+}
+
+impl Hwmon {
+    fn refresh(&mut self, dev: &Path, now: Instant) -> bool {
+        if self.rescan_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.rescan_at = Some(now + DEVICE_RESCAN);
+        let path = find_hwmon(dev);
+        if self.path == path {
+            return false;
+        }
+        self.path = path;
+        true
+    }
+}
+
 /// Degrees Celsius from the die/package sensor, ignoring memory and junction when possible.
 fn hwmon_temp(hwmon: &Path) -> Option<u64> {
     let mut fallback = None;
@@ -377,9 +399,11 @@ fn nonzero_mhz(mhz: Option<u64>) -> Option<u64> {
 // Readers
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub pid: Option<u32>,
+    /// Changes when the tracked process is replaced, even if its PID was recycled.
+    pub generation: u64,
     /// Utilisation is shown, so the (more expensive) fdinfo scan is worthwhile.
     pub want_util: bool,
 }
@@ -388,13 +412,13 @@ type ReadFn = Box<dyn FnMut(&Request) -> GpuSnapshot + Send>;
 
 struct Amd {
     dev: PathBuf,
-    hwmon: Option<PathBuf>,
+    hwmon: Hwmon,
 }
 
 impl Amd {
     fn new(dev: &GpuDevice) -> Self {
         Self {
-            hwmon: find_hwmon(&dev.dev_dir),
+            hwmon: Hwmon::default(),
             dev: dev.dev_dir.clone(),
         }
     }
@@ -403,10 +427,8 @@ impl Amd {
         if runtime_suspended(&self.dev) {
             return GpuSnapshot::default();
         }
-        if self.hwmon.is_none() {
-            self.hwmon = find_hwmon(&self.dev);
-        }
-        let hwmon = self.hwmon.as_deref();
+        self.hwmon.refresh(&self.dev, Instant::now());
+        let hwmon = self.hwmon.path.as_deref();
         let hz_to_mhz = |name: &str| {
             nonzero_mhz(read_uint(hwmon?.join(name)).map(|hz| (hz + 500_000) / 1_000_000))
         };
@@ -454,10 +476,12 @@ fn current_dpm_mhz(path: &Path) -> Option<u64> {
 
 struct Intel {
     dev: PathBuf,
-    hwmon: Option<PathBuf>,
-    freq_paths: Vec<PathBuf>,
+    hwmon: Hwmon,
+    freq_candidates: Vec<PathBuf>,
+    freq_paths: Discovery<Vec<PathBuf>>,
     energy: Option<(Instant, u64)>,
     usage: RenderUsage,
+    last_request: Option<Request>,
     proc_root: PathBuf,
 }
 
@@ -475,15 +499,13 @@ impl Intel {
             Some(dev.dev_dir.join("tile0/gt0/freq0/cur_freq")),
         ];
         Self {
-            hwmon: find_hwmon(&dev.dev_dir),
-            freq_paths: candidates
-                .into_iter()
-                .flatten()
-                .filter(|p| p.exists())
-                .collect(),
+            hwmon: Hwmon::default(),
+            freq_candidates: candidates.into_iter().flatten().collect(),
+            freq_paths: Discovery::default(),
             dev: dev.dev_dir.clone(),
             energy: None,
             usage: RenderUsage::new(&dev.choice.pci, &dev.nodes),
+            last_request: None,
             proc_root: proc_root.to_owned(),
         }
     }
@@ -491,12 +513,14 @@ impl Intel {
     fn read(&mut self, req: &Request) -> GpuSnapshot {
         if runtime_suspended(&self.dev) {
             self.energy = None;
+            self.last_request = None;
             return GpuSnapshot::default();
         }
-        if self.hwmon.is_none() {
-            self.hwmon = find_hwmon(&self.dev);
+        let now = Instant::now();
+        if self.hwmon.refresh(&self.dev, now) {
+            self.energy = None;
         }
-        let hwmon = self.hwmon.as_deref();
+        let hwmon = self.hwmon.path.as_deref();
         let power_mw = hwmon.and_then(|h| {
             hwmon_power_mw(h).or_else(|| {
                 // i915/xe expose cumulative energy in microjoules.
@@ -510,6 +534,11 @@ impl Intel {
                 Some((delta as f64 / dt / 1000.0).round() as u64)
             })
         });
+        if self.last_request.replace(*req) != Some(*req) {
+            // Do not compute a delta across a suspension, PID reuse or an interval
+            // where fdinfo collection was disabled.
+            self.usage.reset(None);
+        }
         let util = req
             .pid
             .filter(|_| req.want_util)
@@ -520,6 +549,13 @@ impl Intel {
             temp: hwmon.and_then(hwmon_temp),
             sm_clock: self
                 .freq_paths
+                .get(now, || {
+                    self.freq_candidates
+                        .iter()
+                        .filter(|p| p.exists())
+                        .cloned()
+                        .collect()
+                })
                 .iter()
                 .find_map(|p| nonzero_mhz(read_uint(p))),
             mem_clock: None,
@@ -591,7 +627,7 @@ static SAMPLERS: Pool = Pool::new(MAX_LIVE_SAMPLERS);
 
 #[derive(Default)]
 struct Shared {
-    latest: Mutex<Option<(Instant, GpuSnapshot)>>,
+    latest: Mutex<Option<(Instant, Request, GpuSnapshot)>>,
     busy: AtomicBool,
 }
 
@@ -628,7 +664,7 @@ fn worker_loop(
     while let Ok(req) = rx.recv() {
         let snap = read(&req);
         if let Ok(mut latest) = shared.latest.lock() {
-            *latest = Some((Instant::now(), snap));
+            *latest = Some((Instant::now(), req, snap));
         }
         shared.busy.store(false, Ordering::Release);
     }
@@ -680,10 +716,18 @@ impl SysfsClient {
                 return None;
             }
         }
-        let latest = *self.worker.as_ref()?.shared.latest.lock().ok()?;
+        let latest = *worker.shared.latest.lock().ok()?;
         latest
-            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(5))
-            .map(|(_, snap)| snap)
+            .filter(|(t, _, _)| t.elapsed() <= Duration::from_secs(5))
+            .map(|(_, measured_for, mut snap)| {
+                // A previous request can complete after a game switch. Temperatures,
+                // clocks and device-wide load still apply to this GPU.
+                if snap.util_process_only && measured_for != req {
+                    snap.util = None;
+                    snap.util_process_only = false;
+                }
+                snap
+            })
     }
 
     /// The thread is stuck in a driver call: detach it and try a fresh one after a delay.
@@ -696,6 +740,7 @@ impl SysfsClient {
         // Dropping the sender ends an idle thread; a busy one exits when its read returns. Either
         // way the thread keeps its permit until it is really gone.
         self.worker = None;
+        self.retry = None;
     }
 }
 
@@ -707,7 +752,7 @@ impl SysfsClient {
 pub struct GpuMonitor {
     selection: Option<String>,
     target: Option<Target>,
-    retry: Option<Instant>,
+    rescan_at: Option<Instant>,
     roots: Arc<Roots>,
     nvml: NvmlClient,
     sysfs: SysfsClient,
@@ -732,7 +777,7 @@ impl GpuMonitor {
             self.selection = normalized;
             self.stop();
             self.target = None;
-            self.retry = None;
+            self.rescan_at = None;
         }
     }
 
@@ -742,14 +787,16 @@ impl GpuMonitor {
     }
 
     pub fn target(&mut self) -> &Target {
-        let stale_missing = matches!(self.target, Some(Target::Missing))
-            && self.retry.is_none_or(|t| Instant::now() >= t);
-        if self.target.is_none() || stale_missing {
+        // A hotplug can renumber DRM nodes or change the preferred automatic GPU.
+        // Keep healthy readers alive (and failed ones backed off) if nothing moved.
+        if self.target.is_none() || self.rescan_at.is_none_or(|t| Instant::now() >= t) {
             let devices = discover(&self.roots, false);
             let target = resolve(self.selection.as_deref(), &devices);
-            self.retry = Some(Instant::now() + RETRY);
-            self.stop();
-            self.target = Some(target);
+            self.rescan_at = Some(Instant::now() + DEVICE_RESCAN);
+            if self.target.as_ref() != Some(&target) {
+                self.stop();
+                self.target = Some(target);
+            }
         }
         self.target.as_ref().expect("resolved above")
     }
@@ -1077,6 +1124,37 @@ mod tests {
     }
 
     #[test]
+    fn gpu_sensors_recover_when_paths_change_without_drm_renumbering() {
+        let (tmp, dev) = amd_fixture();
+        let mut amd = Amd::new(&dev);
+        assert_eq!(amd.read().temp, Some(61));
+        fs::remove_dir_all(dev.dev_dir.join("hwmon/hwmon4")).unwrap();
+        tmp.write("drm/card1/device/hwmon/hwmon9/temp1_input", "72000\n");
+        amd.hwmon.rescan_at = Some(Instant::now());
+        assert_eq!(amd.read().temp, Some(72));
+
+        let (tmp, dev) = intel_fixture("i915");
+        let mut intel = Intel::new(&dev, &tmp.path().join("proc"));
+        let req = Request::default();
+        assert_eq!(intel.read(&req).temp, Some(47));
+        assert!(intel.energy.is_some());
+        fs::remove_dir_all(dev.dev_dir.join("hwmon/hwmon2")).unwrap();
+        tmp.write("drm/card0/device/hwmon/hwmon9/temp1_input", "65000\n");
+        tmp.write("drm/card0/device/hwmon/hwmon9/energy1_input", "5000000\n");
+        tmp.write("drm/card0/gt/gt0/rps_act_freq_mhz", "1350\n");
+        intel.hwmon.rescan_at = Some(Instant::now());
+        intel.freq_paths.0.as_mut().unwrap().0 -= DEVICE_RESCAN;
+        let snap = intel.read(&req);
+        assert_eq!(snap.temp, Some(65));
+        assert_eq!(snap.sm_clock, Some(1350));
+        assert_eq!(
+            snap.power_mw, None,
+            "do not compare different sensor counters"
+        );
+        assert_eq!(intel.energy.unwrap().1, 5_000_000);
+    }
+
+    #[test]
     fn intel_reports_clocks_and_never_invents_vram_or_device_util() {
         for driver in ["i915", "xe"] {
             let (tmp, dev) = intel_fixture(driver);
@@ -1129,6 +1207,7 @@ mod tests {
         let req = Request {
             pid: Some(77),
             want_util: true,
+            ..Request::default()
         };
         assert_eq!(intel.read(&req).util, None);
         tmp.write("proc/77/fdinfo/4", &fdinfo(40_000_000));
@@ -1136,13 +1215,82 @@ mod tests {
         let snap = intel.read(&req);
         assert_eq!(snap.util, Some(10));
         assert!(snap.util_process_only);
+        // A PID can be reused. A new generation starts with a new counter baseline,
+        // even inside the sampling throttle interval.
+        let req = Request {
+            generation: 1,
+            ..req
+        };
+        assert_eq!(intel.read(&req).util, None);
+        tmp.write("proc/77/fdinfo/4", &fdinfo(80_000_000));
+        intel.usage.prev_at = Some(Instant::now() - Duration::from_millis(400));
+        assert_eq!(intel.read(&req).util, Some(10));
         // Utilisation hidden: no fdinfo work and no figure.
         let snap = intel.read(&Request {
-            pid: Some(77),
             want_util: false,
+            ..req
         });
         assert_eq!(snap.util, None);
         assert!(!snap.util_process_only);
+        assert_eq!(intel.read(&req).util, None);
+    }
+
+    #[test]
+    fn in_flight_process_load_is_discarded_without_losing_device_metrics() {
+        let pool = pool(1);
+        let mut client = client_in(pool);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let make = move || -> ReadFn {
+            let mut first = true;
+            Box::new(move |_| {
+                if !std::mem::take(&mut first) {
+                    let _ = release_rx.recv();
+                }
+                GpuSnapshot {
+                    util: Some(53),
+                    util_process_only: true,
+                    temp: Some(47),
+                    ..GpuSnapshot::default()
+                }
+            })
+        };
+        let old = Request {
+            pid: Some(77),
+            generation: 1,
+            want_util: true,
+        };
+        client.sample(true, old, make);
+        let never_spawn = || -> ReadFn { panic!("reader unexpectedly restarted") };
+        wait_for("no process sample", || {
+            client
+                .sample(true, old, never_spawn)
+                .is_some_and(|s| s.util == Some(53))
+        });
+        for req in [
+            Request {
+                pid: Some(88),
+                ..old
+            },
+            Request {
+                generation: 2,
+                ..old
+            },
+            Request {
+                want_util: false,
+                ..old
+            },
+            Request { pid: None, ..old },
+        ] {
+            let snap = client.sample(true, req, never_spawn).unwrap();
+            assert_eq!(snap.util, None);
+            assert!(!snap.util_process_only);
+            assert_eq!(snap.temp, Some(47));
+        }
+        drop(release_tx);
+        client.stop();
+        wait_for("worker was not released", || {
+            pool.live.load(Ordering::Acquire) == 0
+        });
     }
 
     #[test]
@@ -1157,6 +1305,7 @@ mod tests {
         let req = Request {
             pid: Some(12),
             want_util: true,
+            ..Request::default()
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         let snap = loop {
@@ -1318,6 +1467,34 @@ mod tests {
         assert!(monitor.sample(false, Request::default()).is_none());
         assert!(monitor.sysfs.worker.is_none());
         monitor.stop();
+    }
+
+    #[test]
+    fn rescan_follows_drm_renumbering_and_keeps_an_unchanged_target() {
+        let tmp = multi_gpu();
+        let mut monitor = GpuMonitor::with_roots(roots(&tmp));
+        monitor.set_selection(Some("pci:0000:03:00.0"));
+        let Target::Sysfs(first) = monitor.target().clone() else {
+            panic!("missing AMD GPU")
+        };
+        monitor.rescan_at = None;
+        assert!(matches!(monitor.target(), Target::Sysfs(d) if Arc::ptr_eq(&first,d)));
+        fs::rename(tmp.path().join("drm/card1"), tmp.path().join("drm/card7")).unwrap();
+        monitor.rescan_at = None;
+        assert!(matches!(monitor.target(), Target::Sysfs(d) if d.nodes == ["card7"]));
+        fs::remove_dir_all(tmp.path().join("drm/card7")).unwrap();
+        monitor.rescan_at = None;
+        assert!(matches!(monitor.target(), Target::Missing));
+        card(
+            &tmp,
+            "card8",
+            "0000:03:00.0",
+            "1002:744C",
+            "30000",
+            "amdgpu",
+        );
+        monitor.rescan_at = None;
+        assert!(matches!(monitor.target(), Target::Sysfs(d) if d.nodes == ["card8"]));
     }
 
     #[test]
