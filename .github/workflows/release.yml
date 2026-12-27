@@ -6,7 +6,7 @@ on:
       - 'v[0-9]*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   arch-package:
@@ -18,9 +18,10 @@ jobs:
         run: pacman -Syu --noconfirm --needed git nodejs rust pkgconf gtk4 gtk4-layer-shell
 
       - name: Check out tagged source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Build and check package
         shell: bash
@@ -51,14 +52,57 @@ jobs:
           packages=(/tmp/vitals-build/vitals-monitor-*.pkg.tar.zst)
           [[ ${#packages[@]} -eq 1 ]] || { echo "Expected one package, found ${#packages[@]}"; exit 1; }
           cp "${packages[0]}" "$GITHUB_WORKSPACE/vitals-monitor-x86_64.pkg.tar.zst"
-          cd "$GITHUB_WORKSPACE"
-          sha256sum vitals-monitor-x86_64.pkg.tar.zst > vitals-monitor-x86_64.pkg.tar.zst.sha256
 
-      - name: Publish release assets
-        uses: softprops/action-gh-release@v2
+      - name: Transfer tested package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            vitals-monitor-x86_64.pkg.tar.zst
-            vitals-monitor-x86_64.pkg.tar.zst.sha256
+          name: arch-package
+          path: vitals-monitor-x86_64.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    name: Sign, verify and publish
+    needs: arch-package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arch-package
+
+      - name: Sign and verify package
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.ARCH_SIGNING_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.ARCH_SIGNING_PASSPHRASE }}
+          FINGERPRINT: ${{ vars.ARCH_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEY:?Set ARCH_SIGNING_KEY to the ASCII-armored private signing key}"
+          [[ "$FINGERPRINT" =~ ^[[:xdigit:]]{40}$ ]] || { echo 'Set ARCH_SIGNING_FINGERPRINT to the full primary key fingerprint'; exit 1; }
+          package=vitals-monitor-x86_64.pkg.tar.zst
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent || true; rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s' "$SIGNING_KEY" | gpg --batch --import
+          unset SIGNING_KEY
+          gpg --batch --export "$FINGERPRINT" > "$GNUPGHOME/release.gpg"
+          test -s "$GNUPGHOME/release.gpg"
+          printf '%s\n' "$SIGNING_PASSPHRASE" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 \
+            --local-user "$FINGERPRINT" --output "$package.sig" --detach-sign "$package"
+          unset SIGNING_PASSPHRASE
+          gpgv --keyring "$GNUPGHOME/release.gpg" "$package.sig" "$package"
+          gpg --batch --armor --export "$FINGERPRINT" > vitals-monitor-signing-key.asc
+          sha256sum "$package" > "$package.sha256"
+
+      - name: Publish signed assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          package=vitals-monitor-x86_64.pkg.tar.zst
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "$package" "$package.sig" "$package.sha256" vitals-monitor-signing-key.asc

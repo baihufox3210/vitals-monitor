@@ -38,7 +38,7 @@ Frame metrics depend on available NGX logs or GNUMON capture data. The Sources p
 
 ### Arch Linux (x86_64)
 
-For a signed [GitHub Release](https://github.com/baihufox3210/vitals-monitor/releases), obtain the maintainer's full primary key fingerprint through an independent trusted channel. Set `ARCH_SIGNING_FINGERPRINT` to that fingerprint before running the following commands.
+For a signed [GitHub Release](https://github.com/baihufox3210/vitals-monitor/releases), obtain the maintainer's full primary key fingerprint through an independent trusted channel. Set `ARCH_SIGNING_FINGERPRINT` to that fingerprint before running the following commands. Older releases without a signature can be built from source using the instructions below.
 
 ```bash
 (
@@ -59,6 +59,7 @@ For a signed [GitHub Release](https://github.com/baihufox3210/vitals-monitor/rel
   gpgv --keyring "$work/trusted.gpg" "$pkg.sig" "$pkg"
   sudo pacman -U "./$pkg"
 )
+```
 
 Then enable the user service:
 
@@ -67,7 +68,7 @@ systemctl --user daemon-reload
 systemctl --user enable vitals-monitor-overlay.service
 ```
 
-In DMS, rescan plugins and enable **Vitals Monitor** in plugin settings. The package installs the plugin to `/etc/xdg/quickshell/dms-plugins/Vitals`, a system plugin location supported by DMS 2.1.2. A Wayland graphical session is required. The Release URL becomes available after the first Release is published. Release packages are currently unsigned; systems requiring local package signatures will reject them. Each release includes a SHA-256 checksum for detecting download corruption, but it is not a cryptographic signature.
+In DMS, rescan plugins and enable **Vitals Monitor** in plugin settings. The package installs the plugin to `/etc/xdg/quickshell/dms-plugins/Vitals`, a system plugin location supported by DMS 2.1.2. A Wayland graphical session is required. The Release URL becomes available after the first Release is published. The release workflow also generates a SHA-256 checksum. Depending on local pacman policy, the signing key may need to be trusted in the system package keyring.
 
 To update, download and install the latest package again, then reload systemd and restart the service if it is running: `systemctl --user daemon-reload && systemctl --user try-restart vitals-monitor-overlay.service`. Rescan or reload the plugin in DMS. This package does not update automatically with `pacman -Syu`. Remove it with `sudo pacman -R vitals-monitor`.
 
@@ -116,6 +117,8 @@ systemctl --user daemon-reload
 
 Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.config/vitals-monitor/settings.json`). Use the DMS dashboard or GTK settings window to choose the target process, data sources and metrics. The default NGX log search targets Wuthering Waves; other games may require a custom source.
 
+The GTK and DMS editors merge independent changes to metrics and their fields by ID. If two windows make incompatible changes to the same position, reload the settings before retrying the reorder. Settings and profiles each have a 4 MiB limit. An oversized save leaves the existing file intact.
+
 By default the HUD hides while your pointer is over it, including in game, and once hidden it lets clicks through to the game. On Wayland the HUD can briefly catch pointer input as the cursor enters it or during short input probes, which may affect a click. If you turn off hover hiding, the HUD stays visible and remains click-through at all times. Automatic game detection works for Wine and Proton games and for native games launched through Steam. For any other game, set the target process manually.
 
 ### Game profiles and recordings
@@ -133,7 +136,12 @@ Start or stop recording from Sources or the command line. Recording follows the 
 ```bash
 vitals-monitor --control record-start
 vitals-monitor --control record-stop
+vitals-monitor --control record-status
 ```
+
+Stopping immediately ends sampling for the session. While the CSV and JSON summary are being saved, `saving` is true and a new recording cannot start. Check `record-status` until `saving` is false, then inspect `last.status`, `last.summary_path` and any error fields. A failed service query exits nonzero. The dashboard uses the same recording data included in `--control status`.
+
+For raw frames the HUD uses nearest-rank frame-time percentiles. The stability tile converts P50, P95 and P99 frame times to FPS using 1000 divided by milliseconds. LOW uses P99 and is unavailable for logs containing only per-second summaries. A recording estimates the percentile over all collected raw frames with a histogram, so it may differ from the HUD's rolling window. Pre-existing and preview frames are excluded when recording starts or resumes.
 
 ### GPU selection
 
@@ -148,6 +156,23 @@ cargo test --locked
 ```
 
 `cargo run --release -- --sample /path/to/frame_timing.txt` reads a log without starting the overlay.
+
+Optional integration tests from the repository root:
+
+```bash
+# Offscreen dashboard session with Quickshell and Python 3
+tests/qml/run.sh
+
+# Briefly displays a HUD on a Wayland compositor with layer-shell
+cargo build --locked
+python3 tests/wayland.py
+```
+
+The Wayland test uses a temporary configuration, its own D-Bus session and a systemctl stub. It checks recording boundaries, automatic stop and SIGTERM shutdown without controlling the installed service.
+
+### Publishing an Arch package
+
+Before tagging, configure the repository secret `ARCH_SIGNING_KEY` with an ASCII-armored private signing key, `ARCH_SIGNING_PASSPHRASE` with its passphrase, and the variable `ARCH_SIGNING_FINGERPRINT` with the 40-character primary fingerprint. Publish the fingerprint independently so users can authenticate the downloaded key. The build job has read-only repository access. The publish job signs and verifies the tested package before creating a release. Missing signing credentials or failed verification prevent publication.
 
 ## License
 
