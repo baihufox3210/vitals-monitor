@@ -104,5 +104,10 @@ jobs:
         run: |
           set -euo pipefail
           package=vitals-monitor-x86_64.pkg.tar.zst
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
-            "$package" "$package.sig" "$package.sha256" vitals-monitor-signing-key.asc
+          assets=("$package" "$package.sig" "$package.sha256" vitals-monitor-signing-key.asc)
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          elif ! gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${assets[@]}"; then
+            gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          fi
