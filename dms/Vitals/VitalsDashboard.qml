@@ -250,6 +250,12 @@ DashTabComponent {
                 Layout.alignment: Qt.AlignRight
                 spacing: 6
                 HudControls.Action {
+                    visible: root.session.dirty && root.session.failed
+                    text: "捨棄變更並重新載入"
+                    enabled: !root.session.busy
+                    onClicked: root.session.run("read")
+                }
+                HudControls.Action {
                     visible: root.session.preview
                     text: "關閉預覽"
                     enabled: !root.session.busy

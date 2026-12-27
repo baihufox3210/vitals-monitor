@@ -211,25 +211,26 @@ ColumnLayout {
         HudControls.Action {
             text: "開始錄製"
             emphasis: 1
-            enabled: !page.session.recordBusy && !page.session.recording
+            enabled: !page.session.recordBusy && !page.session.recording && !page.session.recordSaving
             onClicked: page.session.recordCommand("start")
         }
         HudControls.Action {
             text: "停止並產生摘要"
-            enabled: !page.session.recordBusy && !!page.session.recording
+            enabled: !page.session.recordBusy && (!!page.session.recording || page.session.recordUnknown)
             onClicked: page.session.recordCommand("stop")
         }
     }
     HudControls.Label {
         Layout.fillWidth: true
-        visible: !!page.session.recording
-        text: "● " + page.recordingText(page.session.recording)
+        visible: page.session.recordSaving || page.session.recordUnknown || !!page.session.recording
+        textFormat: Text.PlainText
+        text: page.session.recordUnknown ? "錄製狀態未知，可重試停止錄製。" : page.session.recordSaving ? "已停止錄製，正在儲存摘要…" : "● " + page.recordingText(page.session.recording)
         wrapMode: Text.Wrap
     }
     HudControls.Label {
         Layout.fillWidth: true
         // Also the summary of a recording that ended by itself, delivered by the status poll.
-        visible: !page.session.recording && !!page.session.recordSummary
+        visible: !page.session.recordUnknown && !page.session.recordSaving && !page.session.recording && !!page.session.recordSummary
         textFormat: Text.PlainText
         text: page.summaryText(page.session.recordSummary)
         wrapMode: Text.Wrap
@@ -341,8 +342,6 @@ ColumnLayout {
                 page.session.loadGpus();
             if (!page.session.profilesLoaded && !page.session.profileFailed)
                 page.session.loadProfiles();
-            // Recording continues in the service whichever page is open, so ask it, not assume.
-            page.session.recordCommand("status");
         }
     }
 }

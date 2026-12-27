@@ -30,9 +30,12 @@ Item {
     // Settings this page has edited since it last applied. With "patch", only these are sent, so
     // an apply never rewrites what another editor changed.
     property var touched: ({})
+    // updateMetric and moveMetric copy before editing, so this snapshot remains unchanged.
+    property var savedTiles: []
     // Latest `--control status` reply while a diagnostics view is polling, else null.
     property var diagnostics: null
     property bool diagnosticsBusy: false
+    property bool discardStatus: false
 
     // GPUs the installed binary can monitor (`--list-gpus`). A binary without that flag leaves
     // the list empty and gpusError set; the GPU row is only shown when read-config has "gpu".
@@ -54,9 +57,10 @@ Item {
     property var recording: null
     property var recordSummary: null
     property bool recordBusy: false
+    property bool recordSaving: false
+    property bool recordUnknown: false
     property bool recordFailed: false
     property string recordMessage: ""
-    property string recordOp: ""
     property bool recordMessageFromStatus: false
 
     function touch(key) {
@@ -114,14 +118,20 @@ Item {
             if (key !== "blacklist" && key !== "capabilities" && (!patching || touched[key]))
                 out[key] = draft[key];
         }
+        if (patching && touched.tiles && capabilities.indexOf("tile_patch") >= 0)
+            out.tiles = {
+                base: savedTiles,
+                draft: draft.tiles
+            };
         if (!patching || touched.blacklist)
             out.blacklist = entries;
         return out;
     }
 
     function refreshStatus() {
-        if (closing || diagnosticsBusy)
+        if (closing || diagnosticsBusy || recordBusy)
             return;
+        discardStatus = false;
         diagnosticsBusy = true;
         statusRequest.command = ["/usr/bin/env", executable, "--control", "status"];
         statusRequest.running = true;
@@ -129,7 +139,9 @@ Item {
 
     function finishStatus(code, status) {
         diagnosticsBusy = false;
-        if (closing)
+        // A start/stop sent since this poll began owns the newer state, even
+        // when its reply has already arrived.
+        if (closing || discardStatus)
             return;
         const note = (text, level) => ({
                 rows: [
@@ -141,14 +153,24 @@ Item {
                 ]
             });
         if (code !== 0 || status !== 0) {
-            diagnostics = note("無法取得診斷資料：" + (statusError.text.trim() || "請確認已安裝較新的 Vitals Monitor。"), "warn");
+            const problem = "無法取得診斷資料：" + (statusError.text.trim() || "請確認已安裝較新的 Vitals Monitor。");
+            diagnostics = note(problem, "warn");
+            acceptRecording(null, problem, true);
             return;
         }
         try {
             const data = JSON.parse(statusOutput.text);
-            diagnostics = data.service === "stopped" ? note("Vitals Monitor 服務尚未啟動。按「預覽」或「套用」後會啟動並開始診斷。", "info") : data;
+            if (data.service === "stopped") {
+                diagnostics = note("Vitals Monitor 服務尚未啟動。按「預覽」或「套用」後會啟動並開始診斷。", "info");
+                acceptRecording({active: false}, "", true);
+            } else {
+                diagnostics = data;
+                acceptRecording(data.recording, "", true);
+            }
         } catch (error) {
-            diagnostics = note("診斷資料格式不相容，請更新 Vitals Monitor 執行檔。", "warn");
+            const problem = "診斷資料格式不相容，請更新 Vitals Monitor 執行檔。";
+            diagnostics = note(problem, "warn");
+            acceptRecording(null, problem, true);
         }
     }
 
@@ -248,54 +270,45 @@ Item {
         if (closing || recordBusy)
             return;
         recordBusy = true;
-        recordOp = op;
+        if (diagnosticsBusy)
+            discardStatus = true;
         recordRequest.command = ["/usr/bin/env", executable, "--control", "record-" + op];
         recordRequest.running = true;
     }
 
-    // All three record-* commands print a report: {active, current, last}. `current` is the live
-    // recording; `last` is the most recent finished one, which includes a recording that ended by
-    // itself (the game exited), so an idle poll still delivers its summary.
     function finishRecord(code, status) {
         recordBusy = false;
         if (closing)
             return;
-        const poll = recordOp === "status";
-        let report = null;
-        let problem = "";
         if (code !== 0 || status !== 0) {
-            problem = missing(code) || recordError.text.trim() || "錄製指令執行失敗，請更新 Vitals Monitor 執行檔。";
-        } else {
-            try {
-                report = JSON.parse(recordOutput.text);
-            } catch (error) {
-                report = null;
-            }
-            // A stopped service has no recording; it is reported as an idle, empty report.
-            if (report && report.service === "stopped")
-                report = {
-                    active: false,
-                    current: null,
-                    last: null
-                };
-            if (!report || typeof report.active !== "boolean")
-                problem = "錄製回覆格式不相容，請更新 Vitals Monitor 執行檔。";
+            acceptRecording(null, missing(code) || recordError.text.trim() || "錄製指令執行失敗。", false);
+            return;
         }
-        if (problem) {
-            // Never keep showing "recording" that cannot be confirmed. A failed poll only reports
-            // when no action error is on screen, so it cannot replace a meaningful one.
+        let report = null;
+        try {
+            report = JSON.parse(recordOutput.text);
+        } catch (error) {
+            // A malformed reply is an unknown state, never confirmation of a stop.
+        }
+        acceptRecording(report, "", false);
+    }
+
+    function acceptRecording(report, problem, poll) {
+        if (!report || typeof report.active !== "boolean") {
+            recordUnknown = true;
+            recordSaving = false;
             recording = null;
             if (!poll || recordMessage === "" || recordMessageFromStatus) {
                 recordFailed = true;
-                recordMessage = problem;
+                recordMessage = problem || "錄製回覆格式不相容，請更新 Vitals Monitor 執行檔。";
                 recordMessageFromStatus = poll;
             }
             return;
         }
+        recordUnknown = false;
+        recordSaving = !!report.saving;
         recording = report.active ? (report.current ?? {}) : null;
         recordSummary = report.last ?? null;
-        // A good poll clears only a failed poll's message; an action's message stays until the
-        // next action replaces it.
         if (!poll || recordMessageFromStatus) {
             recordMessage = "";
             recordFailed = false;
@@ -308,7 +321,7 @@ Item {
     }
 
     function run(op) {
-        if (closing || busy || (op !== "read" && !draft) || (op === "read" && draft))
+        if (closing || busy || (op !== "read" && !draft))
             return;
         if ((op === "apply" || op === "preview") && !draft.target.trim()) {
             targetRequired();
@@ -362,7 +375,9 @@ Item {
                 capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
                 delete data.capabilities;
                 touched = {};
+                savedTiles = data.tiles;
                 draft = data;
+                dirty = false;
             } catch (error) {
                 failed = true;
                 message = "無法讀取設定：" + error.message;
@@ -373,8 +388,20 @@ Item {
             if (op === "apply" || (op === "stop-preview" && token === previewToken))
                 previewToken = "";
             if (op === "apply") {
+                // The service may have merged another editor's tile edits. A legacy
+                // apply has no response body and leaves the local layout intact.
+                if (touched.tiles && capabilities.indexOf("tile_patch") >= 0 && requestOutput.text.trim()) {
+                    try {
+                        const merged = JSON.parse(requestOutput.text).tiles;
+                        if (Array.isArray(merged))
+                            draft = Object.assign({}, draft, {tiles: merged});
+                    } catch (error) {
+                        // The apply itself succeeded. Keep using the displayed snapshot.
+                    }
+                }
                 dirty = false;
                 touched = {};
+                savedTiles = draft.tiles;
             }
             message = op === "apply" ? "設定已套用。" : op === "preview" ? "預覽中，尚未儲存。" : "預覽已關閉。";
         }
