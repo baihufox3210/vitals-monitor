@@ -588,6 +588,10 @@ pub fn open(app: &Application) {
     status.set_hexpand(true);
     footer.append(&status);
     let save = button("套用變更", "primary");
+    let reload_tiles = button("重新載入指標", "quiet");
+    reload_tiles.set_tooltip_text(Some("捨棄未儲存的指標變更，其他編輯會保留"));
+    reload_tiles.set_visible(false);
+    footer.append(&reload_tiles);
     footer.append(&preview);
     footer.append(&save);
     let quit = button("結束 Vitals Monitor", "quiet");
@@ -621,6 +625,7 @@ pub fn open(app: &Application) {
     let shown = Rc::new(RefCell::new(config.clone()));
     let read_draft = Rc::new({
         let shown = Rc::clone(&shown);
+        let tiles = Rc::clone(&tiles);
         move || Config {
             tiles: tiles.borrow().clone(),
             columns: columns.value_as_int() as u32,
@@ -713,8 +718,30 @@ pub fn open(app: &Application) {
         });
     }
 
+    {
+        let shown = Rc::clone(&shown);
+        let tiles = Rc::clone(&tiles);
+        let list = list.clone();
+        let expanded = Rc::clone(&expanded);
+        let status = status.clone();
+        reload_tiles.connect_clicked(move |button| match Config::load() {
+            Ok(config) => {
+                shown.borrow_mut().tiles.clone_from(&config.tiles);
+                tiles.borrow_mut().clone_from(&config.tiles);
+                tile_list(&list, &tiles, &expanded);
+                status.set_text("已重新載入指標");
+                status.set_tooltip_text(None);
+                button.set_visible(false);
+            }
+            Err(error) => {
+                status.set_text(&format!("無法重新載入指標：{error}"));
+                status.set_tooltip_text(Some(&error.to_string()));
+            }
+        });
+    }
+
     save.connect_clicked(move |_| {
-        let draft = read_draft();
+        let mut draft = read_draft();
         if draft.target.is_empty() {
             status.set_text("請輸入遊戲執行檔名稱。");
             return;
@@ -731,11 +758,20 @@ pub fn open(app: &Application) {
         let next = match Config::update(&patch) {
             Ok(saved) => saved,
             Err(error) => {
+                reload_tiles.set_visible(patch.contains_key("tiles"));
                 status.set_text(&format!("無法儲存設定：{error}"));
                 status.set_tooltip_text(Some(&error.to_string()));
                 return;
             }
         };
+        reload_tiles.set_visible(false);
+        // Reconcile independent tile edits from other windows on a successful save. The
+        // next drag or toggle must start from the merged layout the user now sees.
+        if draft.tiles != next.tiles {
+            draft.tiles.clone_from(&next.tiles);
+            tiles.borrow_mut().clone_from(&next.tiles);
+            tile_list(&list, &tiles, &expanded);
+        }
         *shown.borrow_mut() = draft;
         // What the HUD shows is what is on disk, which may include another editor's changes.
         style(stylesheet(&next.css).unwrap_or_else(|_| stylesheet("").expect("empty CSS")));
@@ -1225,12 +1261,16 @@ fn set_text(text: &Label, value: &str) {
 /// (including a recording that ended by itself). An idle report clears the live line but leaves
 /// the notice alone, so an error from a button press is never wiped by polling.
 fn render_recording(ui: &RecordUi, report: &RecordingReport) {
-    ui.start.set_sensitive(!report.active);
+    ui.start.set_sensitive(!report.active && !report.saving);
     ui.stop.set_sensitive(report.active);
     match (&report.current, report.active) {
         (Some(now), true) => {
             set_text(&ui.status, &describe_status(now));
             warn(&ui.status, now.error.is_some() || now.truncated);
+        }
+        _ if report.saving => {
+            set_text(&ui.status, "已停止錄製，正在儲存摘要…");
+            warn(&ui.status, false);
         }
         _ => {
             set_text(&ui.status, "");
