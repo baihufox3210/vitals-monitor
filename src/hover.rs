@@ -201,7 +201,15 @@ impl Hover {
                     .translate_coordinates(&window, 0, 0)
                     .map(|(x, y)| (x, y, body.allocated_width(), body.allocated_height()));
                 hover.bounds.set(bounds);
-                hover.publish();
+                hover.publish(true);
+            }
+        });
+        // The window's own handler runs after its class handler has resized the GDK surface and
+        // allocated every child, so this is the last word before the frame commits.
+        let weak = Rc::downgrade(&hover);
+        window.connect_size_allocate(move |_, _| {
+            if let Some(hover) = weak.upgrade() {
+                hover.publish(true);
             }
         });
         let weak = Rc::downgrade(&hover);
@@ -210,7 +218,7 @@ impl Hover {
                 // GTK creates a new wl_surface for every map, so nothing published earlier holds.
                 hover.published.set(None);
                 hover.update(|m| m.set_mapped(true));
-                hover.publish();
+                hover.publish(false);
             }
         });
         let weak = Rc::downgrade(&hover);
@@ -252,10 +260,14 @@ impl Hover {
             });
             *self.timer.borrow_mut() = Some(source);
         }
-        self.publish();
+        self.publish(false);
     }
 
-    fn publish(&self) {
+    /// Pushes the current phase to the compositor. `layout` is set while GTK is allocating the
+    /// window: the region then rides along with the frame already being drawn, and it is
+    /// reapplied unconditionally because GDK drops its input region whenever the surface is
+    /// reshaped (a resize commit then carries `set_input_region(nil)`, i.e. full input).
+    fn publish(&self, layout: bool) {
         let (Some(window), Some(body)) = (self.window.upgrade(), self.body.upgrade()) else {
             return;
         };
@@ -266,9 +278,12 @@ impl Hover {
         // Without a known allocation, stay click-through rather than guess.
         let region = self.bounds.get().filter(|_| target.input);
         let state = (region, target.opaque);
-        if self.published.replace(Some(state)) == Some(state) {
+        let changed = self.published.replace(Some(state)) != Some(state);
+        if !changed && !layout {
             return;
         }
+        // Non-interactive phases also set pass-through, a separate flag that survives reshaping.
+        surface.set_pass_through(!target.input);
         let shape = match region {
             Some((x, y, w, h)) => {
                 cairo::Region::create_rectangle(&cairo::RectangleInt::new(x, y, w, h))
@@ -276,9 +291,13 @@ impl Hover {
             None => cairo::Region::create(),
         };
         surface.input_shape_combine_region(&shape, 0, 0);
-        body.set_opacity(if target.opaque { 1. } else { 0. });
-        // GDK's Wayland backend sends the input region with the next frame's commit.
-        window.queue_draw();
+        if changed {
+            body.set_opacity(if target.opaque { 1. } else { 0. });
+            if !layout {
+                // GDK's Wayland backend sends the input region with the next frame's commit.
+                window.queue_draw();
+            }
+        }
     }
 }
 

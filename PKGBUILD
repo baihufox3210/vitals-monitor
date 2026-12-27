@@ -1,6 +1,6 @@
 # Maintainer: baihufox3210
 pkgname=vitals-monitor-git
-pkgver=0.1.0.r0.g0000000
+pkgver=0.1.1.r0.g0000000
 pkgrel=1
 pkgdesc='Wayland game performance overlay with a DMS dashboard'
 arch=('x86_64')

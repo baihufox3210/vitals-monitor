@@ -2,7 +2,7 @@
   "id": "vitalsMonitor",
   "name": "Vitals Monitor",
   "description": "遊戲 FPS、影格時間與硬體狀態面板設定",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "baihufox3210",
   "icon": "monitoring",
   "type": "dash",

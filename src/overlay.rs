@@ -191,16 +191,12 @@ impl Overlay {
                 hud.rebuild();
                 hud.built = Some(layout);
             }
-            hud.hover.set_enabled(hud.config.hover_hide);
         }
         Self::refresh(this);
     }
 
-    pub fn set_preview(this: &Rc<RefCell<Self>>, enabled: bool, mut config: Config) {
+    pub fn set_preview(this: &Rc<RefCell<Self>>, enabled: bool, config: Config) {
         this.borrow_mut().preview = enabled;
-        if enabled {
-            config.hover_hide = false;
-        }
         Self::configure(this, config);
     }
 
@@ -232,6 +228,9 @@ impl Overlay {
         }
         let visible =
             hud.preview || (hud.config.overlay && (!hud.config.auto_show || pid.is_some()));
+        // Sets the input mode before the surface maps.
+        let hover = hover_allowed(visible, hud.preview, hud.config.hover_hide);
+        hud.hover.set_enabled(hover);
         if visible {
             hud.show(this);
         } else {
@@ -676,9 +675,15 @@ fn chart(history: History) -> DrawingArea {
     graph
 }
 
+/// Effective hover hiding: the saved preference applies whenever the HUD is shown for real,
+/// tracked game or not. Preview never hides, and never changes the preference itself.
+fn hover_allowed(visible: bool, preview: bool, preference: bool) -> bool {
+    visible && !preview && preference
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Layout;
+    use super::{Layout, hover_allowed};
     use crate::config::Config;
 
     #[test]
@@ -701,6 +706,15 @@ mod tests {
         assert!(!same(|c| c.width += 1));
         assert!(!same(|c| c.columns = 2));
         assert!(!same(|c| c.css = ".hud { padding: 0; }".into()));
+    }
+
+    #[test]
+    fn hover_follows_preference_when_visible() {
+        // visible, preview, preference
+        assert!(hover_allowed(true, false, true), "normal or tracked game");
+        assert!(!hover_allowed(true, false, false), "preference off");
+        assert!(!hover_allowed(true, true, true), "preview");
+        assert!(!hover_allowed(false, false, true), "hidden");
     }
 
     #[test]
