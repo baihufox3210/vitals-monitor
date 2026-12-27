@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Patch},
     overlay::Overlay,
+    status::RecordingReport,
 };
 use gtk::{
     Application, CssParserError, CssProvider, gdk, gio,
@@ -138,11 +139,16 @@ impl Session {
         let arg = |i: usize| args.get(i).copied().flatten();
         match operation {
             "status" => {
-                let report = self.hud.borrow_mut().status().report();
+                let report = self.hud.borrow().status().report();
                 return serde_json::to_string(&report)
                     .map(Some)
                     .map_err(|e| e.to_string());
             }
+            "record-start" => {
+                return report(&Overlay::record_start(&self.hud)?);
+            }
+            "record-stop" => return report(&Overlay::record_stop(&self.hud)),
+            "record-status" => return report(&self.hud.borrow().record_status()),
             "apply" | "preview" => {
                 let preview = operation == "preview";
                 let owner = if preview { token(arg(1))? } else { None };
@@ -155,13 +161,9 @@ impl Session {
                 if merged.target.trim().is_empty() {
                     return Err("請輸入遊戲執行檔名稱".into());
                 }
-                // A stylesheet that was not edited and does not parse (hand-edited file) must not
-                // block other changes; it behaves like an empty one, as at startup.
-                let css = if patch.contains_key("css") {
-                    provider(&merged.css)?
-                } else {
-                    provider(&merged.css).or_else(|_| provider(""))?
-                };
+                if patch.contains_key("css") {
+                    provider(&merged.css)?;
+                }
                 let config = if preview {
                     self.previews.begin(owner);
                     merged
@@ -171,12 +173,13 @@ impl Session {
                     self.previews.applied();
                     saved
                 };
-                let text = if provider(&config.css).is_ok() {
-                    config.css.clone()
-                } else {
-                    String::new()
+                // The saved config can contain a stylesheet another editor applied after the
+                // validation read. Use the same config for both the stylesheet and the HUD.
+                let (css, text) = match provider(&config.css) {
+                    Ok(css) => (css, config.css.as_str()),
+                    Err(_) => (provider("")?, ""),
                 };
-                self.set_style(css, &text);
+                self.set_style(css, text);
                 Overlay::set_preview(&self.hud, preview, config);
             }
             "stop-preview" => {
@@ -200,6 +203,12 @@ impl Session {
         }
         Ok(None)
     }
+}
+
+fn report(report: &RecordingReport) -> Result<Option<String>, String> {
+    serde_json::to_string(report)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// The settings object of an `apply` or `preview` request.
@@ -240,7 +249,7 @@ fn provider(text: &str) -> Result<CssProvider, String> {
 
 /// What a client may rely on. Clients that see no list assume the original protocol, in which every
 /// request carries the complete settings.
-const CAPABILITIES: &[&str] = &["patch", "status", "gpu"];
+const CAPABILITIES: &[&str] = &["patch", "status", "gpu", "profiles", "recording"];
 
 pub fn read_config() -> i32 {
     let document = Config::load().and_then(|config| {
@@ -267,13 +276,16 @@ pub fn read_config() -> i32 {
 /// service, not treated as legacy. A status request must not start the HUD just to describe it.
 fn active_only(args: &[String]) -> bool {
     let op = args.get(2).map(String::as_str);
-    op == Some("status")
+    matches!(op, Some("status" | "record-status" | "record-stop"))
         || (op == Some("stop-preview")
             && matches!(token(args.get(3).map(String::as_str)), Ok(None)))
 }
 
 /// What `--control status` prints when the service is not running.
 const STOPPED: &str = r#"{"version":1,"service":"stopped","rows":[]}"#;
+
+/// What the recording commands print when the service is not running: nothing is recording.
+const NOT_RECORDING: &str = r#"{"active":false,"current":null,"last":null}"#;
 
 pub fn control(args: &[String]) -> i32 {
     let active_only = active_only(args);
@@ -286,8 +298,10 @@ pub fn control(args: &[String]) -> i32 {
     match command.output() {
         Ok(output) if output.status.success() => run(args),
         _ if active_only => {
-            if args.get(2).is_some_and(|op| op == "status") {
-                println!("{STOPPED}");
+            match args.get(2).map(String::as_str) {
+                Some("status") => println!("{STOPPED}"),
+                Some("record-status" | "record-stop") => println!("{NOT_RECORDING}"),
+                _ => (),
             }
             0
         }
@@ -442,6 +456,20 @@ mod tests {
             "a status request must not start the HUD"
         );
         assert!(!super::active_only(&with(&["apply", "{}"])));
+    }
+
+    #[test]
+    fn recording_queries_and_stop_do_not_start_the_service() {
+        let a = |op: &str| ["vitals", "control", op].map(String::from).to_vec();
+        assert!(super::active_only(&a("record-status")));
+        assert!(super::active_only(&a("record-stop")));
+        assert!(!super::active_only(&a("record-start")));
+        let idle: serde_json::Value = serde_json::from_str(super::NOT_RECORDING).unwrap();
+        let live = serde_json::to_value(crate::status::RecordingReport::default()).unwrap();
+        assert_eq!(
+            idle, live,
+            "a stopped service reports what an idle one does"
+        );
     }
 
     #[test]

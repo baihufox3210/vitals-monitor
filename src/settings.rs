@@ -2,7 +2,9 @@ use crate::{
     config::{Config, Metric, Tile},
     dms::stylesheet,
     overlay::Overlay,
-    status::{Level, Row},
+    profiles::{ProfileStore, UpsertOutcome},
+    recording::{RecordingStatus, RecordingSummary},
+    status::{Level, RecordingReport, Row},
     system::gpu_devices,
 };
 use gtk::{
@@ -420,6 +422,7 @@ pub fn open(app: &Application) {
     let active_css = Rc::new(RefCell::new(custom));
     let overlay = Overlay::new(app, config.clone());
     let overlay_for_diagnostics = overlay.clone();
+    let overlay_for_recording = overlay.clone();
     if let Ok(hud) = &overlay {
         Overlay::configure(hud, config.clone());
     }
@@ -564,6 +567,12 @@ pub fn open(app: &Application) {
     );
     gpu_note.set_wrap(true);
     sources.append(&gpu_note);
+    sources.append(&label("遊戲設定檔", "group-title"));
+    let profiles = profile_group();
+    sources.append(&profiles.group);
+    sources.append(&label("錄製", "group-title"));
+    let recording = recording_group();
+    sources.append(&recording.group);
     sources.append(&label("診斷", "group-title"));
     let (diagnostics, cells) = diagnostics_group();
     sources.append(&diagnostics);
@@ -635,6 +644,7 @@ pub fn open(app: &Application) {
         }
     });
     let applied = Rc::new(RefCell::new(config));
+    let applied_for_profiles = Rc::clone(&applied);
     let preview_on = Rc::new(std::cell::Cell::new(false));
     let style = Rc::new(move |provider: CssProvider| {
         if let Some(old) = active_css.borrow_mut().replace(provider.clone()) {
@@ -748,7 +758,15 @@ pub fn open(app: &Application) {
         });
         status.set_tooltip_text(None);
     });
-    watch_diagnostics(&window, &stack, cells, overlay_for_diagnostics);
+    connect_profiles(&profiles, &applied_for_profiles);
+    let update_recording = connect_recording(&recording, &overlay_for_recording);
+    watch_diagnostics(
+        &window,
+        &stack,
+        cells,
+        overlay_for_diagnostics,
+        update_recording,
+    );
     window.present();
 }
 
@@ -760,30 +778,44 @@ fn on_disk(fallback: &Rc<RefCell<Config>>) -> Config {
     config
 }
 
-type DiagnosticRows = Vec<(Label, Label)>;
+/// The diagnostics lines. The backend decides how many rows there are (profile and recording
+/// rows were added), so cells are created as rows arrive and surplus ones are blanked.
+struct Diagnostics {
+    group: GtkBox,
+    cells: RefCell<Vec<(Label, Label)>>,
+}
+
+type DiagnosticRows = Rc<Diagnostics>;
 
 fn diagnostics_group() -> (GtkBox, DiagnosticRows) {
     let group = GtkBox::new(Orientation::Vertical, 8);
     group.add_css_class("settings-group");
-    let cells = (0..4)
-        .map(|_| {
-            let row = GtkBox::new(Orientation::Horizontal, 12);
-            let name = label("", "diag-label");
-            name.set_valign(Align::Start);
-            let text = label("", "muted");
-            text.set_wrap(true);
-            text.set_hexpand(true);
-            text.set_selectable(true);
-            row.append(&name);
-            row.append(&text);
-            group.append(&row);
-            (name, text)
-        })
-        .collect();
-    (group, cells)
+    let rows = Rc::new(Diagnostics {
+        group: group.clone(),
+        cells: RefCell::new(Vec::new()),
+    });
+    (group, rows)
 }
 
-fn render_diagnostics(cells: &DiagnosticRows, rows: &[Row]) {
+fn diagnostic_cell(group: &GtkBox) -> (Label, Label) {
+    let row = GtkBox::new(Orientation::Horizontal, 12);
+    let name = label("", "diag-label");
+    name.set_valign(Align::Start);
+    let text = label("", "muted");
+    text.set_wrap(true);
+    text.set_hexpand(true);
+    text.set_selectable(true);
+    row.append(&name);
+    row.append(&text);
+    group.append(&row);
+    (name, text)
+}
+
+fn render_diagnostics(diagnostics: &DiagnosticRows, rows: &[Row]) {
+    let mut cells = diagnostics.cells.borrow_mut();
+    while cells.len() < rows.len() {
+        cells.push(diagnostic_cell(&diagnostics.group));
+    }
     for (i, (name, text)) in cells.iter().enumerate() {
         let row = rows.get(i);
         let (label, body) = row.map_or(("", ""), |r| (r.label, r.text.as_str()));
@@ -810,11 +842,12 @@ fn watch_diagnostics(
     stack: &gtk::Stack,
     cells: DiagnosticRows,
     overlay: Result<Rc<RefCell<Overlay>>, &'static str>,
+    recording: Rc<dyn Fn()>,
 ) {
     let timer = Rc::new(RefCell::new(None::<glib::SourceId>));
     let refresh = Rc::new(move || {
         let rows = match &overlay {
-            Ok(hud) => hud.borrow_mut().status().rows(),
+            Ok(hud) => hud.borrow().status().rows(),
             Err(reason) => vec![Row {
                 label: "狀態",
                 text: format!("面板無法使用，無法診斷：{reason}"),
@@ -822,6 +855,7 @@ fn watch_diagnostics(
             }],
         };
         render_diagnostics(&cells, &rows);
+        recording();
     });
     let sync = {
         let (window, stack) = (window.downgrade(), stack.downgrade());
@@ -854,6 +888,21 @@ fn watch_diagnostics(
     window.connect_visible_notify(move |_| on_window());
     // `present` maps the window after this returns.
     glib::idle_add_local_once(move || sync());
+}
+
+fn warn(text: &Label, on: bool) {
+    if on {
+        text.add_css_class("diag-warn");
+    } else {
+        text.remove_css_class("diag-warn");
+    }
+}
+
+fn message_label() -> Label {
+    let text = label("", "muted");
+    text.set_wrap(true);
+    text.set_selectable(true);
+    text
 }
 
 // ---- GPU selection -------------------------------------------------------------------------
@@ -892,6 +941,359 @@ fn gpu_picker(current: &str) -> GpuPicker {
     drop.set_selected(selected as u32);
     drop.update_property(&[gtk::accessible::Property::Label("監控 GPU")]);
     GpuPicker { drop, ids }
+}
+
+// ---- Game profiles -------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ProfileUi {
+    group: GtkBox,
+    list: GtkBox,
+    name: Entry,
+    selector: Entry,
+    save: Button,
+    message: Label,
+}
+
+fn profile_group() -> ProfileUi {
+    let group = GtkBox::new(Orientation::Vertical, 8);
+    group.add_css_class("settings-group");
+    let list = GtkBox::new(Orientation::Vertical, 4);
+    group.append(&list);
+    let name = entry("");
+    name.set_placeholder_text(Some("設定檔名稱"));
+    let selector = entry("");
+    selector.set_placeholder_text(Some("steam:1234 或 exe:game.exe"));
+    field(&group, "名稱", &name);
+    field(&group, "對應遊戲", &selector);
+    let save = button("儲存已套用的設定", "quiet");
+    save.set_halign(Align::Start);
+    group.append(&save);
+    let note = label(
+        "設定檔會儲存目前「已套用」的面板配置，尚未按「套用變更」的編輯不會包含在內。同名設定檔會被覆寫。",
+        "muted",
+    );
+    note.set_wrap(true);
+    group.append(&note);
+    let message = message_label();
+    group.append(&message);
+    ProfileUi {
+        group,
+        list,
+        name,
+        selector,
+        save,
+        message,
+    }
+}
+
+fn selector_text(steam_app_id: u32, executable: &str) -> String {
+    let mut parts = Vec::new();
+    if steam_app_id != 0 {
+        parts.push(format!("steam:{steam_app_id}"));
+    }
+    if !executable.is_empty() {
+        parts.push(format!("exe:{executable}"));
+    }
+    parts.join(" · ")
+}
+
+/// `steam:1234` or `exe:name`, the same selectors `--profiles save` takes.
+fn parse_selector(text: &str) -> Result<(u32, String), String> {
+    let bad = || "對應遊戲格式應為 steam:APPID（非零）或 exe:執行檔名稱".to_string();
+    match text.trim().split_once(':').ok_or_else(bad)? {
+        ("steam", id) => match id.trim().parse::<u32>() {
+            Ok(id) if id != 0 => Ok((id, String::new())),
+            _ => Err(bad()),
+        },
+        ("exe", exe) if !exe.trim().is_empty() => Ok((0, exe.trim().to_string())),
+        _ => Err(bad()),
+    }
+}
+
+fn refresh_profiles(ui: &ProfileUi) {
+    while let Some(child) = ui.list.first_child() {
+        ui.list.remove(&child);
+    }
+    let store = match ProfileStore::open_default() {
+        Ok(store) => store,
+        Err(error) => {
+            ui.message.set_text(&format!("無法讀取設定檔：{error}"));
+            warn(&ui.message, true);
+            return;
+        }
+    };
+    let profiles = store.list();
+    if profiles.is_empty() {
+        ui.list.append(&label("尚無設定檔。", "muted"));
+    }
+    for profile in profiles {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let words = GtkBox::new(Orientation::Vertical, 2);
+        words.set_hexpand(true);
+        words.append(&label(&profile.name, "tile-name"));
+        words.append(&label(
+            &selector_text(profile.steam_app_id, &profile.executable),
+            "tile-description",
+        ));
+        row.append(&words);
+        let edit = button("覆寫", "quiet");
+        edit.set_tooltip_text(Some("把名稱與對應遊戲填入下方欄位，再按儲存即可覆寫"));
+        let remove = button("移除", "quiet");
+        for widget in [&edit, &remove] {
+            widget.set_valign(Align::Center);
+            row.append(widget);
+        }
+        let (name, selector) = (ui.name.clone(), ui.selector.clone());
+        let (id, exe, title) = (
+            profile.steam_app_id,
+            profile.executable.clone(),
+            profile.name.clone(),
+        );
+        edit.connect_clicked(move |_| {
+            name.set_text(&title);
+            selector.set_text(&if id != 0 {
+                format!("steam:{id}")
+            } else {
+                format!("exe:{exe}")
+            });
+        });
+        let owner = ui;
+        let ui = ui.clone();
+        let title = profile.name;
+        remove.connect_clicked(move |_| {
+            let result = ProfileStore::open_default()
+                .and_then(|store| store.remove(&title))
+                .map(|removed| {
+                    if removed {
+                        format!("已移除設定檔「{title}」")
+                    } else {
+                        format!("找不到設定檔「{title}」")
+                    }
+                });
+            match result {
+                Ok(text) => {
+                    ui.message.set_text(&text);
+                    warn(&ui.message, false);
+                }
+                Err(error) => {
+                    ui.message.set_text(&format!("無法移除設定檔：{error}"));
+                    warn(&ui.message, true);
+                }
+            }
+            refresh_profiles(&ui);
+        });
+        owner.list.append(&row);
+    }
+}
+
+fn connect_profiles(ui: &ProfileUi, applied: &Rc<RefCell<Config>>) {
+    refresh_profiles(ui);
+    let ui_ref = ui.clone();
+    let applied = Rc::clone(applied);
+    ui.save.connect_clicked(move |_| {
+        let ui = &ui_ref;
+        let name = ui.name.text().trim().to_string();
+        let result = if name.is_empty() {
+            Err("請輸入設定檔名稱。".to_string())
+        } else {
+            parse_selector(&ui.selector.text()).and_then(|(id, exe)| {
+                let store = ProfileStore::open_default().map_err(|e| e.to_string())?;
+                let config = on_disk(&applied);
+                store
+                    .upsert_from_config(&name, id, &exe, &config)
+                    .map_err(|e| e.to_string())
+            })
+        };
+        match result {
+            Ok(outcome) => {
+                let verb = match outcome {
+                    UpsertOutcome::Created => "已建立",
+                    UpsertOutcome::Updated => "已更新",
+                    UpsertOutcome::Unchanged => "沒有變更",
+                };
+                ui.message.set_text(&format!("{verb}設定檔「{name}」"));
+                warn(&ui.message, false);
+            }
+            Err(error) => {
+                ui.message.set_text(&format!("無法儲存設定檔：{error}"));
+                warn(&ui.message, true);
+            }
+        }
+        refresh_profiles(ui);
+    });
+}
+
+// ---- Recording -----------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct RecordUi {
+    group: GtkBox,
+    start: Button,
+    stop: Button,
+    status: Label,
+    summary: Label,
+    /// The outcome of the last button press. Polling never writes here, so an error stays until
+    /// the next action.
+    notice: Label,
+}
+
+fn recording_group() -> RecordUi {
+    let group = GtkBox::new(Orientation::Vertical, 8);
+    group.add_css_class("settings-group");
+    let controls = GtkBox::new(Orientation::Horizontal, 8);
+    let start = button("開始錄製", "quiet");
+    let stop = button("停止並產生摘要", "quiet");
+    stop.set_sensitive(false);
+    controls.append(&start);
+    controls.append(&stop);
+    group.append(&controls);
+    let (status, summary, notice) = (message_label(), message_label(), message_label());
+    group.append(&notice);
+    group.append(&status);
+    group.append(&summary);
+    RecordUi {
+        group,
+        start,
+        stop,
+        status,
+        summary,
+        notice,
+    }
+}
+
+fn clock(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn describe_status(now: &RecordingStatus) -> String {
+    let mut out = format!("錄製中 · {} · {} 筆", clock(now.elapsed_ms), now.samples);
+    if let Some(game) = &now.game {
+        out.push_str(&format!(" · {game}"));
+    }
+    if now.truncated {
+        out.push_str(" · 已達筆數上限");
+    }
+    out.push_str(&format!("\n{}", now.csv_path));
+    if let Some(error) = &now.error {
+        out.push_str(&format!("\n錯誤：{error}"));
+    }
+    out
+}
+
+fn describe_summary(summary: &RecordingSummary) -> String {
+    let number = |value: Option<f64>| value.map_or_else(|| "--".to_string(), |v| format!("{v:.1}"));
+    let mut out = format!(
+        "{} · {} · {} 筆",
+        if summary.status == "completed" {
+            "上次錄製完成"
+        } else {
+            "上次錄製結束（發生錯誤，已保留部分資料）"
+        },
+        clock(summary.duration_ms),
+        summary.samples
+    );
+    if summary.truncated {
+        out.push_str(" · 已達筆數上限");
+    }
+    out.push_str(&format!(
+        "\n平均原生 {} FPS · 平均輸出 {} FPS · 影格時間 P95 {} ms",
+        number(summary.native_fps.mean_of_samples),
+        number(summary.output_fps.mean_of_samples),
+        number(summary.frame_time.p95_ms_approx),
+    ));
+    out.push_str(&format!("\nCSV：{}", summary.csv_path));
+    match (&summary.summary_path, &summary.summary_error) {
+        (Some(path), _) => out.push_str(&format!("\n摘要：{path}")),
+        (None, Some(error)) => out.push_str(&format!("\n無法寫入摘要：{error}")),
+        _ => (),
+    }
+    if let Some(error) = &summary.error {
+        out.push_str(&format!("\n錯誤：{error}"));
+    }
+    out
+}
+
+fn set_text(text: &Label, value: &str) {
+    if text.text() != value {
+        text.set_text(value);
+    }
+}
+
+/// Shows what the overlay reports now: the live recording, or, when idle, the last finished one
+/// (including a recording that ended by itself). An idle report clears the live line but leaves
+/// the notice alone, so an error from a button press is never wiped by polling.
+fn render_recording(ui: &RecordUi, report: &RecordingReport) {
+    ui.start.set_sensitive(!report.active);
+    ui.stop.set_sensitive(report.active);
+    match (&report.current, report.active) {
+        (Some(now), true) => {
+            set_text(&ui.status, &describe_status(now));
+            warn(&ui.status, now.error.is_some() || now.truncated);
+        }
+        _ => {
+            set_text(&ui.status, "");
+            warn(&ui.status, false);
+        }
+    }
+    match (&report.last, report.active) {
+        (Some(last), false) => {
+            set_text(&ui.summary, &describe_summary(last));
+            warn(&ui.summary, last.status != "completed");
+        }
+        _ => {
+            set_text(&ui.summary, "");
+            warn(&ui.summary, false);
+        }
+    }
+}
+
+/// Wires the buttons and returns the refresh the diagnostics timer calls.
+fn connect_recording(
+    ui: &RecordUi,
+    overlay: &Result<Rc<RefCell<Overlay>>, &'static str>,
+) -> Rc<dyn Fn()> {
+    let Ok(hud) = overlay else {
+        ui.start.set_sensitive(false);
+        ui.notice.set_text("面板無法使用，無法錄製。");
+        warn(&ui.notice, true);
+        return Rc::new(|| ());
+    };
+    let update: Rc<dyn Fn()> = {
+        let (hud, ui) = (Rc::clone(hud), ui.clone());
+        Rc::new(move || {
+            let report = hud.borrow().record_status();
+            render_recording(&ui, &report);
+        })
+    };
+    {
+        let (hud, button_ui, update) = (Rc::clone(hud), ui.clone(), Rc::clone(&update));
+        ui.start.connect_clicked(move |_| {
+            match Overlay::record_start(&hud) {
+                Ok(_) => {
+                    button_ui.notice.set_text("");
+                    warn(&button_ui.notice, false);
+                }
+                Err(error) => {
+                    button_ui.notice.set_text(&format!("無法開始錄製：{error}"));
+                    warn(&button_ui.notice, true);
+                }
+            }
+            update();
+        });
+    }
+    {
+        let (hud, button_ui, update) = (Rc::clone(hud), ui.clone(), Rc::clone(&update));
+        ui.stop.connect_clicked(move |_| {
+            Overlay::record_stop(&hud);
+            button_ui.notice.set_text("");
+            warn(&button_ui.notice, false);
+            update();
+        });
+    }
+    update();
+    update
 }
 
 fn add_page(stack: &gtk::Stack, page: &GtkBox, name: &str, title: &str) {

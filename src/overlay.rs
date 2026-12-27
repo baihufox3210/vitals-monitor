@@ -1,9 +1,14 @@
 use crate::{
     config::{Config, Metric, Tile},
-    frames::{self, FrameTail, GameProbe},
+    frames::{self, FrameTail, Frames, Game, GameProbe},
     gnumon::{self, Gnumon},
     hover::Hover,
-    status::{self, Detection, GnumonState, NgxState, Origin, Process, Source, Status},
+    profiles::ProfileStore,
+    recording::{OutputSource, Recorder, RecordingOptions, RecordingSummary, Sample},
+    status::{
+        self, Detection, GnumonState, NgxState, Origin, Process, ProfileState, RecordingReport,
+        Source, Status,
+    },
     system::System,
 };
 use gtk::{
@@ -62,8 +67,20 @@ pub struct Overlay {
     gnumon: Gnumon,
     probe: GameProbe,
     system: System,
+    /// The settings as saved or previewed, with no profile applied. Detection, the enable flags
+    /// and previews read this one.
+    base: Config,
+    /// What the HUD shows: `base` with the matching game profile applied.
     config: Config,
     pid: Option<u32>,
+    /// The tracked process, identified when its PID changes.
+    game: Option<Game>,
+    profiles: Option<ProfileStore>,
+    profile: ProfileState,
+    /// When the profile store may be opened again after it failed to open.
+    profiles_retry: Option<Instant>,
+    recorder: Recorder,
+    last_recording: Option<RecordingSummary>,
     last_system: Option<Instant>,
     preview: bool,
     sampler: Option<glib::SourceId>,
@@ -120,8 +137,15 @@ impl Overlay {
             gnumon: Gnumon::default(),
             probe: GameProbe::default(),
             system: System::default(),
+            base: config.clone(),
             config,
             pid: None,
+            game: None,
+            profiles: None,
+            profile: ProfileState::default(),
+            profiles_retry: None,
+            recorder: Recorder::new(),
+            last_recording: None,
             last_system: None,
             preview: false,
             sampler: None,
@@ -142,60 +166,251 @@ impl Overlay {
         Ok(overlay)
     }
 
+    /// Takes the settings as saved or previewed; the matching game profile is applied on top.
     pub fn configure(this: &Rc<RefCell<Self>>, config: Config) {
         {
             let mut hud = this.borrow_mut();
-            if hud.config.timing_path != config.timing_path || hud.config.target != config.target {
-                hud.tail = FrameTail::default();
-                hud.history.borrow_mut().clear();
+            if hud.base.target != config.target {
+                // Looked up again by the refresh below; a recording of the same process goes on.
                 hud.pid = None;
+                hud.game = None;
+                hud.reset_tail();
             }
-            if hud.config.gnumon != config.gnumon {
-                hud.gnumon.stop();
-            }
-            hud.system.set_gpu(config.gpu_selection());
-            let layout = Layout::of(&config);
-            hud.config = config;
-            hud.last_system = None;
-            if hud.built.as_ref() != Some(&layout) {
-                hud.rebuild();
-                hud.built = Some(layout);
-            }
+            hud.base = config;
+            hud.reapply();
         }
         Self::refresh(this);
     }
 
     pub fn set_preview(this: &Rc<RefCell<Self>>, enabled: bool, config: Config) {
-        this.borrow_mut().preview = enabled;
+        {
+            let mut hud = this.borrow_mut();
+            let changed = std::mem::replace(&mut hud.preview, enabled) != enabled;
+            if changed && hud.recorder.is_active() {
+                hud.reset_tail();
+                hud.gnumon.stop();
+            }
+        }
         Self::configure(this, config);
     }
 
-    /// A copy of what the HUD already knows, built when a diagnostics view asks. It reads no
-    /// files and starts nothing; the only I/O is one small `/proc` read to name a detected game.
-    pub fn status(&mut self) -> Status {
+    /// Starts recording the tracked game, which is looked for now even if the HUD is off. Nothing
+    /// is recorded without this call, and never while previewing.
+    pub fn record_start(this: &Rc<RefCell<Self>>) -> Result<RecordingReport, String> {
+        {
+            let mut hud = this.borrow_mut();
+            if hud.recorder.is_active() {
+                return Err("已在錄製中".into());
+            }
+            if hud.preview {
+                return Err("預覽中無法錄製，請先關閉預覽".into());
+            }
+            hud.track(true);
+            let Some(game) = hud.game.clone() else {
+                return Err("找不到遊戲程序，無法開始錄製。請先啟動遊戲。".into());
+            };
+            // Rows already in the log are history: read them unkept before collection begins.
+            hud.reset_tail();
+            let timing = hud.config.timing_path.clone();
+            let _ = hud.tail.sample(Path::new(&timing));
+            hud.tail.collect_raw(true);
+            let started = hud.recorder.start(RecordingOptions {
+                game: Some(game.exe.clone()),
+                game_key: Some(game.key()),
+                pid: Some(game.pid()),
+                steam_app_id: Some(game.steam_app_id).filter(|id| *id != 0),
+                ..RecordingOptions::default()
+            });
+            if let Err(e) = started {
+                hud.tail.collect_raw(false);
+                return Err(format!("無法開始錄製：{e}"));
+            }
+            hud.ensure_sampler(this);
+        }
+        Self::refresh(this);
+        Ok(this.borrow().record_status())
+    }
+
+    /// Ends the recording, if there is one, and reports it as the last one. Stopping twice is fine.
+    pub fn record_stop(this: &Rc<RefCell<Self>>) -> RecordingReport {
+        {
+            let mut hud = this.borrow_mut();
+            if let Ok(summary) = hud.recorder.finish() {
+                hud.finished(summary);
+            }
+        }
+        Self::refresh(this);
+        this.borrow().record_status()
+    }
+
+    pub fn record_status(&self) -> RecordingReport {
+        RecordingReport {
+            active: self.recorder.is_active(),
+            current: self.recorder.status(),
+            last: self.last_recording.clone(),
+        }
+    }
+
+    fn finished(&mut self, summary: RecordingSummary) {
+        self.tail.collect_raw(false);
+        self.last_recording = Some(summary);
+    }
+
+    /// A fresh frame log reader. A recording in progress keeps collecting from the new file.
+    fn reset_tail(&mut self) {
+        self.tail = FrameTail::default();
+        self.history.borrow_mut().clear();
+        if self.recorder.is_active() && !self.preview {
+            let timing = self.config.timing_path.clone();
+            let _ = self.tail.sample(Path::new(&timing));
+            self.tail.collect_raw(true);
+        }
+    }
+
+    /// Recomputes the effective settings from `base`, the tracked game and the profile store, and
+    /// applies them. Cheap when nothing that matters changed.
+    fn reapply(&mut self) {
+        // A preview shows the settings being edited, so no profile applies to it.
+        let matched = match (&self.game, &self.profiles, self.preview) {
+            (Some(game), Some(store), false) => {
+                resolve_profile(store, &self.base, game.steam_app_id, &game.exe)
+            }
+            _ => None,
+        };
+        let config = match matched {
+            Some((name, by, config)) => {
+                self.profile.active = Some(name);
+                self.profile.matched_by = Some(by);
+                config
+            }
+            None => {
+                self.profile.active = None;
+                self.profile.matched_by = None;
+                self.base.clone()
+            }
+        };
+        self.set_effective(config);
+    }
+
+    fn set_effective(&mut self, config: Config) {
+        if self.config.timing_path != config.timing_path {
+            self.config.timing_path.clone_from(&config.timing_path);
+            self.reset_tail();
+        }
+        if self.config.gnumon != config.gnumon {
+            self.gnumon.stop();
+        }
+        self.system.set_gpu(config.gpu_selection());
+        let layout = Layout::of(&config);
+        self.config = config;
+        self.last_system = None;
+        if self.built.as_ref() != Some(&layout) {
+            self.rebuild();
+            self.built = Some(layout);
+        }
+    }
+
+    /// Keeps the store current and says whether it changed what matches. Opening and reloading
+    /// cost one `stat` while the file is unchanged.
+    fn sync_profiles(&mut self) -> bool {
+        match &self.profiles {
+            Some(store) => match store.reload() {
+                Ok(changed) => {
+                    self.profile.error = None;
+                    changed
+                }
+                // The last good profiles stay in effect; the problem is reported.
+                Err(e) => {
+                    self.profile.error = Some(e.to_string());
+                    false
+                }
+            },
+            None if self.profiles_retry.is_none_or(|t| Instant::now() >= t) => {
+                match ProfileStore::open_default() {
+                    Ok(store) => {
+                        self.profiles = Some(store);
+                        self.profile.error = None;
+                        true
+                    }
+                    Err(e) => {
+                        self.profile.error = Some(e.to_string());
+                        self.profiles_retry = Some(Instant::now() + Duration::from_secs(10));
+                        false
+                    }
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// Finds the game (looking even when the HUD is off, if `force` or a recording needs it), keeps
+    /// its identity, ends a recording of a process that is gone, and follows profile changes.
+    fn track(&mut self, force: bool) {
+        let detect = force || self.base.overlay || self.preview || self.recorder.is_active();
+        let pid = if !detect {
+            None
+        } else if self.base.auto_detect {
+            let blacklist: Vec<&str> = self
+                .base
+                .blacklist
+                .iter()
+                .filter(|e| e.enabled && !e.name.is_empty())
+                .map(|e| e.name.as_str())
+                .collect();
+            self.probe.find_any(&blacklist)
+        } else {
+            self.probe.find(&self.base.target)
+        };
+        let game = match (pid, &self.game) {
+            (Some(pid), Some(known)) if known.pid() == pid && self.probe.still(known) => {
+                Some(known.clone())
+            }
+            (Some(pid), _) => self.probe.identify(pid),
+            (None, _) => None,
+        };
+        let key = game.as_ref().map(Game::key);
+        let moved = self.game.as_ref().map(Game::key) != key;
+        // A recording belongs to one process: it ends when that process is lost or replaced.
+        if !self.preview
+            && let Some(summary) = self.recorder.game_changed(key.as_deref())
+        {
+            self.finished(summary);
+        }
+        self.pid = game.as_ref().map(Game::pid);
+        self.game = game;
+        if moved {
+            self.reset_tail();
+            self.gnumon.stop();
+            self.origin = status::Frames::default();
+        }
+        let mut changed = moved;
+        if self.game.is_some() && !self.preview {
+            changed |= self.sync_profiles();
+        }
+        if changed {
+            self.reapply();
+        }
+    }
+
+    /// A snapshot of the sources and process already tracked by the HUD.
+    pub fn status(&self) -> Status {
         let sampling = self.sampler.is_some();
-        let active = self.config.overlay || self.preview;
-        let auto = self.config.auto_detect;
-        let name = match self.pid {
-            Some(pid) if auto => self.probe.name(pid),
+        let recording = self.recorder.is_active();
+        let active = self.base.overlay || self.preview || recording;
+        let auto = self.base.auto_detect;
+        let name = match &self.game {
+            Some(game) if auto => Some(game.exe.clone()),
             _ if auto => None,
-            _ => Some(self.config.target.clone()),
+            _ => Some(self.base.target.clone()),
         };
         let detection = match (active, self.pid) {
             (false, _) => Detection::Inactive,
             (true, None) => Detection::Searching,
             (true, Some(_)) => Detection::Found,
         };
-        let wants_frames = [
-            Metric::Fps,
-            Metric::FrameTime,
-            Metric::FrameStats,
-            Metric::Dlss,
-        ]
-        .into_iter()
-        .any(|m| self.config.wants(m));
+        let wants_frames = recording || wants_frames(&self.config);
         let wants_output =
-            self.config.wants(Metric::Fps) && self.config.wants_field(Metric::Fps, "output");
+            (recording && !self.preview) || self.config.wants_field(Metric::Fps, "output");
         let ms = |t: std::time::Duration| t.as_millis() as u64;
 
         let tail = self.tail.health();
@@ -250,49 +465,32 @@ impl Overlay {
                 mode: if auto { "auto" } else { "target" },
                 name,
                 pid: self.pid,
+                steam_app_id: self
+                    .game
+                    .as_ref()
+                    .map(|g| g.steam_app_id)
+                    .filter(|id| *id != 0),
             },
             ngx,
             gnumon,
             frames: self.origin,
+            profile: self.profile.clone(),
+            recording: self.record_status(),
         }
     }
 
     fn refresh(this: &Rc<RefCell<Self>>) {
         let mut hud = this.borrow_mut();
-        let pid = if hud.config.overlay || hud.preview {
-            if hud.config.auto_detect {
-                let blacklist: Vec<String> = hud
-                    .config
-                    .blacklist
-                    .iter()
-                    .filter(|e| e.enabled && !e.name.is_empty())
-                    .map(|e| e.name.clone())
-                    .collect();
-                let blacklist_refs: Vec<&str> = blacklist.iter().map(|s| s.as_str()).collect();
-                hud.probe.find_any(&blacklist_refs)
-            } else {
-                let target = hud.config.target.clone();
-                hud.probe.find(&target)
-            }
-        } else {
-            None
-        };
-        if hud.pid != pid {
-            hud.pid = pid;
-            hud.tail = FrameTail::default();
-            hud.history.borrow_mut().clear();
-            hud.gnumon.stop();
-            hud.origin = status::Frames::default();
-        }
+        hud.track(false);
         let visible =
-            hud.preview || (hud.config.overlay && (!hud.config.auto_show || pid.is_some()));
+            hud.preview || (hud.base.overlay && (!hud.base.auto_show || hud.pid.is_some()));
         // Sets the input mode before the surface maps.
         let hover = hover_allowed(visible, hud.preview, hud.config.hover_hide);
         hud.hover.set_enabled(hover);
         if visible {
             hud.show(this);
         } else {
-            hud.hide();
+            hud.hide(this);
         }
     }
 
@@ -302,28 +500,48 @@ impl Overlay {
         if !self.window.is_visible() {
             self.window.present();
         }
-        if self.sampler.is_none() {
-            self.sample();
-            let weak = Rc::downgrade(this);
-            self.sampler = Some(glib::timeout_add_local(
-                Duration::from_millis(250),
-                move || {
-                    let Some(hud) = weak.upgrade() else {
-                        return ControlFlow::Break;
-                    };
-                    hud.borrow_mut().sample();
-                    ControlFlow::Continue
-                },
-            ));
-        }
+        self.ensure_sampler(this);
     }
 
-    /// Unmaps the surface and releases sampling resources, once per visible period.
-    fn hide(&mut self) {
-        if !self.window.is_visible() && self.sampler.is_none() {
+    /// Starts the 250 ms sampler, which a visible HUD and a recording each need.
+    fn ensure_sampler(&mut self, this: &Rc<RefCell<Self>>) {
+        if self.sampler.is_some() {
+            return;
+        }
+        self.sample();
+        let weak = Rc::downgrade(this);
+        self.sampler = Some(glib::timeout_add_local(
+            Duration::from_millis(250),
+            move || {
+                let Some(hud) = weak.upgrade() else {
+                    return ControlFlow::Break;
+                };
+                hud.borrow_mut().sample();
+                ControlFlow::Continue
+            },
+        ));
+    }
+
+    /// Unmaps the surface and releases sampling resources, once per visible period. A recording
+    /// keeps sampling its game (frames only) without the surface.
+    fn hide(&mut self, this: &Rc<RefCell<Self>>) {
+        let mapped = self.window.is_visible();
+        let recording = self.recorder.is_active();
+        if !mapped && self.sampler.is_none() {
             return;
         }
         self.window.set_visible(false);
+        if recording {
+            if mapped {
+                self.system.release();
+                self.history.borrow_mut().clear();
+                self.last_system = None;
+                self.captured = None;
+                self.origin = status::Frames::default();
+            }
+            self.ensure_sampler(this);
+            return;
+        }
         if let Some(timer) = self.sampler.take() {
             timer.remove();
         }
@@ -478,23 +696,65 @@ impl Overlay {
     }
 
     fn sample(&mut self) {
-        let wants_frames = self.config.wants(Metric::Fps)
-            || self.config.wants(Metric::FrameTime)
-            || self.config.wants(Metric::FrameStats)
-            || self.config.wants(Metric::Dlss);
+        let shown = self.window.is_visible();
+        let tiles = shown && wants_frames(&self.config);
+        let recording = self.recorder.is_active() && !self.preview;
+        // A recording reads the frame log and the capture whether or not any tile shows them.
+        let frames = if tiles || recording {
+            self.pid
+                .and_then(|_| self.tail.sample(Path::new(&self.config.timing_path)))
+        } else {
+            None
+        };
+        let output_tile = shown
+            && self.labels.contains_key(&Metric::Fps)
+            && self.config.wants_field(Metric::Fps, "output");
+        let capture = if output_tile || recording {
+            self.gnumon.sample(Path::new(&self.config.gnumon), self.pid)
+        } else {
+            self.gnumon.stop();
+            None
+        };
+        if recording {
+            self.record(frames, capture);
+        }
+        if !shown {
+            return;
+        }
+        self.update_tiles(tiles, frames, capture.filter(|_| output_tile));
+        if self
+            .last_system
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(950))
+        {
+            self.last_system = Some(Instant::now());
+            self.system.sample(&self.config, self.pid, |metric, value| {
+                if let Some(label) = self.labels.get(&metric) {
+                    set(label, &value);
+                }
+            });
+        }
+    }
+
+    /// Offers this tick's observation to the recording. Preview is never recorded.
+    fn record(&mut self, frames: Option<Frames>, capture: Option<f64>) {
+        if self.preview {
+            return;
+        }
+        self.recorder.frame_times(self.tail.new_frame_times());
+        let sample = recording_sample(self.pid, frames, capture);
+        if self.recorder.sample(&sample).is_err()
+            && let Ok(summary) = self.recorder.finish()
+        {
+            // The write failed: the partial file is kept and reported as the last recording.
+            self.finished(summary);
+        }
+    }
+
+    fn update_tiles(&mut self, wants_frames: bool, frames: Option<Frames>, capture: Option<f64>) {
         if wants_frames {
-            let frames = self
-                .pid
-                .and_then(|_| self.tail.sample(Path::new(&self.config.timing_path)));
             if let Some(label) = self.labels.get(&Metric::Fps) {
                 let want_native = self.config.wants_field(Metric::Fps, "native");
                 let want_output = self.config.wants_field(Metric::Fps, "output");
-                let capture = if want_output {
-                    self.gnumon.sample(Path::new(&self.config.gnumon), self.pid)
-                } else {
-                    self.gnumon.stop();
-                    None
-                };
                 let left = frames
                     .map(|f| format!("{:.0}", f.render))
                     .unwrap_or_else(|| "--".into());
@@ -531,7 +791,6 @@ impl Overlay {
                     }));
                 }
             } else {
-                self.gnumon.stop();
                 self.origin = status::Frames::default();
             }
             if let Some(label) = self.labels.get(&Metric::FrameStats) {
@@ -667,21 +926,59 @@ impl Overlay {
                 }
             }
         } else {
-            self.gnumon.stop();
             self.origin = status::Frames::default();
         }
-        if self
-            .last_system
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(950))
-        {
-            self.last_system = Some(Instant::now());
-            self.system.sample(&self.config, self.pid, |metric, value| {
-                if let Some(label) = self.labels.get(&metric) {
-                    set(label, &value);
-                }
-            });
-        }
     }
+}
+
+fn wants_frames(config: &Config) -> bool {
+    [
+        Metric::Fps,
+        Metric::FrameTime,
+        Metric::FrameStats,
+        Metric::Dlss,
+    ]
+    .into_iter()
+    .any(|m| config.wants(m))
+}
+
+/// One recording row's worth of observation. Output FPS is the GNUMON capture when there is one,
+/// otherwise the estimate from logged generated frames, and says which; the frame-time cells are
+/// the log's rolling window, used only when no raw frame times arrived in the interval.
+fn recording_sample(pid: Option<u32>, frames: Option<Frames>, capture: Option<f64>) -> Sample {
+    let (output_fps, output_source) = match (capture, frames.and_then(|f| f.generated)) {
+        (Some(fps), _) => (Some(fps), Some(OutputSource::Gnumon)),
+        (None, Some(fps)) => (Some(fps), Some(OutputSource::NgxEstimate)),
+        (None, None) => (None, None),
+    };
+    Sample {
+        pid,
+        native_fps: frames.map(|f| f.render),
+        output_fps,
+        output_source,
+        reported_mean_ms: frames.map(|f| f.average_ms),
+        reported_p95_ms: frames.and_then(|f| f.p95_ms),
+        reported_peak_ms: frames.map(|f| f.peak_ms),
+        preview: false,
+    }
+}
+
+/// The profile for a game, applied to `base`: its name, which key matched (a Steam app ID wins
+/// over the executable), and the resulting settings.
+fn resolve_profile(
+    store: &ProfileStore,
+    base: &Config,
+    steam_app_id: u32,
+    exe: &str,
+) -> Option<(String, &'static str, Config)> {
+    let profile = store.find_match(steam_app_id, exe)?;
+    let by = if steam_app_id != 0 && profile.steam_app_id == steam_app_id {
+        "steam_app_id"
+    } else {
+        "executable"
+    };
+    let config = profile.apply_to(base);
+    Some((profile.name, by, config))
 }
 
 fn hud_label(text: &str, class: &str, align: f32) -> Label {
@@ -750,8 +1047,8 @@ fn hover_allowed(visible: bool, preview: bool, preference: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, hover_allowed};
-    use crate::config::Config;
+    use super::{Layout, hover_allowed, recording_sample, resolve_profile};
+    use crate::{config::Config, frames::Frames, profiles::ProfileStore, recording::OutputSource};
 
     #[test]
     fn only_layout_changes_rebuild_the_body() {
@@ -773,6 +1070,79 @@ mod tests {
         assert!(!same(|c| c.width += 1));
         assert!(!same(|c| c.columns = 2));
         assert!(!same(|c| c.css = ".hud { padding: 0; }".into()));
+    }
+
+    #[test]
+    fn recording_rows_name_their_output_source_and_never_claim_preview() {
+        let frames = Frames {
+            render: 60.,
+            generated: Some(120.),
+            average_ms: 16.6,
+            peak_ms: 30.,
+            p95_ms: Some(20.),
+            ..Frames::default()
+        };
+        let estimate = recording_sample(Some(7), Some(frames), None);
+        assert_eq!(estimate.output_source, Some(OutputSource::NgxEstimate));
+        assert_eq!(estimate.output_fps, Some(120.));
+        assert_eq!(estimate.native_fps, Some(60.));
+        assert_eq!(estimate.reported_p95_ms, Some(20.));
+        assert!(!estimate.preview && estimate.pid == Some(7));
+        let captured = recording_sample(Some(7), Some(frames), Some(118.));
+        assert_eq!(captured.output_source, Some(OutputSource::Gnumon));
+        assert_eq!(captured.output_fps, Some(118.));
+        // Without the frame log only the capture remains; with nothing there is no source at all.
+        let capture_only = recording_sample(Some(7), None, Some(90.));
+        assert_eq!(
+            (capture_only.native_fps, capture_only.output_fps),
+            (None, Some(90.))
+        );
+        let nothing = recording_sample(None, None, None);
+        assert!(nothing.output_source.is_none() && nothing.reported_mean_ms.is_none());
+    }
+
+    #[test]
+    fn steam_id_profile_wins_and_detection_stays_with_the_base() {
+        let dir =
+            std::env::temp_dir().join(format!("vitals-monitor-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ProfileStore::open(dir.join("profiles.json")).unwrap();
+        let mut layout = Config::parse(br#"{"timing_path":""}"#).unwrap();
+        layout.width = 520;
+        store
+            .upsert_from_config("By exe", 0, "Game.exe", &layout)
+            .unwrap();
+        layout.width = 640;
+        store
+            .upsert_from_config("By app", 1234, "", &layout)
+            .unwrap();
+
+        let mut base = Config::parse(br#"{"timing_path":""}"#).unwrap();
+        base.target = "Chosen.exe".into();
+        base.auto_detect = true;
+        base.overlay = true;
+        base.gpu = "pci:0000:03:00.0".into();
+        let (name, by, config) = resolve_profile(&store, &base, 1234, "game.EXE").unwrap();
+        assert_eq!(
+            (name.as_str(), by, config.width),
+            ("By app", "steam_app_id", 640)
+        );
+        let (name, by, config) = resolve_profile(&store, &base, 0, "game.EXE").unwrap();
+        assert_eq!(
+            (name.as_str(), by, config.width),
+            ("By exe", "executable", 520)
+        );
+        let (name, ..) = resolve_profile(&store, &base, 99, "game.exe").unwrap();
+        assert_eq!(
+            name, "By exe",
+            "an unknown app ID falls back to the executable"
+        );
+        assert!(resolve_profile(&store, &base, 99, "other.exe").is_none());
+        // Detection, enable flags and the GPU stay the user's global choice.
+        assert_eq!(config.target, "Chosen.exe");
+        assert!(config.auto_detect && config.overlay);
+        assert_eq!(config.gpu, "pci:0000:03:00.0");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

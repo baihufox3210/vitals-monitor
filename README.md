@@ -103,6 +103,23 @@ Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.c
 
 By default the HUD hides while your pointer is over it, including in game, and once hidden it lets clicks through to the game. On Wayland the HUD can briefly catch pointer input as the cursor enters it or during short input probes, which may affect a click. If you turn off hover hiding, the HUD stays visible and remains click-through at all times. Automatic game detection works for Wine and Proton games and for native games launched through Steam. For any other game, set the target process manually.
 
+### Game profiles and recordings
+
+Save the applied HUD layout and frame sources as a game profile. Profiles match the tracked game's Steam App ID first and then its executable name. The HUD uses the global layout when there is no match. Profile data lives alongside settings in `profiles.json`.
+
+```bash
+vitals-monitor --profiles save "My Steam game" steam:1234
+vitals-monitor --profiles save "My native game" exe:mygame
+vitals-monitor --profiles list
+```
+
+Start or stop recording from Sources or the command line. Recording follows the selected game even with the HUD hidden, pauses during a settings preview, and finishes when the tracked process exits or changes. The CSV samples once per second and identifies measured GNUMON output FPS and estimated NGX output FPS. The JSON summary reports an approximate session P95 when the recording includes raw NGX frame times. Both files are saved under `$XDG_STATE_HOME/vitals-monitor/sessions` (normally `~/.local/state/vitals-monitor/sessions`).
+
+```bash
+vitals-monitor --control record-start
+vitals-monitor --control record-stop
+```
+
 ### GPU selection
 
 Choose a GPU in Sources. Automatic selection prefers NVIDIA, then AMD, then Intel. NVIDIA uses NVML. AMD readings come from the amdgpu driver and available hwmon sensors. Intel i915 and xe expose clocks and available hwmon readings, and the Intel utilisation number marked `proc` describes the tracked game's render activity. Available metrics depend on the driver and GPU. Run `vitals-monitor --list-gpus` to see the available device IDs.

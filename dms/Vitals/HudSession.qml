@@ -40,6 +40,25 @@ Item {
     property bool gpusLoaded: false
     property string gpuError: ""
 
+    // Game profiles (`--profiles`). Saving snapshots the settings already applied on disk, never
+    // this page's unapplied edits.
+    property var profiles: []
+    property bool profilesLoaded: false
+    property bool profileBusy: false
+    property bool profileFailed: false
+    property string profileMessage: ""
+    property string profileOp: ""
+
+    // Recording (`--control record-*`). `recording` is the live status, null when idle;
+    // `recordSummary` is the reply of the last stop.
+    property var recording: null
+    property var recordSummary: null
+    property bool recordBusy: false
+    property bool recordFailed: false
+    property string recordMessage: ""
+    property string recordOp: ""
+    property bool recordMessageFromStatus: false
+
     function touch(key) {
         if (!touched[key])
             touched = Object.assign({}, touched, {
@@ -162,6 +181,125 @@ Item {
         } catch (error) {
             gpus = [];
             gpuError = "GPU 清單格式不相容，請更新 Vitals Monitor 執行檔。";
+        }
+    }
+
+    function profileCommand(op, args) {
+        if (closing || profileBusy)
+            return;
+        profileBusy = true;
+        profileOp = op;
+        profileRequest.command = ["/usr/bin/env", executable, "--profiles"].concat(args);
+        profileRequest.running = true;
+    }
+
+    // A refresh asked for while another command runs is done right after it, never dropped.
+    property bool profileReload: false
+
+    function loadProfiles() {
+        if (profileBusy || profileRequest.running) {
+            profileReload = true;
+            return;
+        }
+        profileReload = false;
+        profileCommand("list", ["list"]);
+    }
+
+    function saveProfile(name, selector) {
+        profileCommand("save", ["save", name.trim(), selector.trim()]);
+    }
+
+    function removeProfile(name) {
+        profileCommand("remove", ["remove", name]);
+    }
+
+    function finishProfile(code, status) {
+        profileBusy = false;
+        if (closing)
+            return;
+        const op = profileOp;
+        if (code !== 0 || status !== 0) {
+            profileFailed = true;
+            profileMessage = missing(code) || profileError.text.trim() || "設定檔指令執行失敗，請更新 Vitals Monitor 執行檔。";
+            return;
+        }
+        if (op === "list") {
+            try {
+                const data = JSON.parse(profileOutput.text);
+                if (!Array.isArray(data))
+                    throw new Error("format");
+                profiles = data;
+                profilesLoaded = true;
+            } catch (error) {
+                profileFailed = true;
+                profileMessage = "設定檔清單格式不相容，請更新 Vitals Monitor 執行檔。";
+            }
+            if (profileReload)
+                Qt.callLater(loadProfiles);
+            return;
+        }
+        profileFailed = false;
+        profileMessage = profileOutput.text.trim() || (op === "save" ? "設定檔已儲存。" : "設定檔已移除。");
+        // Not restarted from inside onExited: the process has not finished tearing down yet.
+        Qt.callLater(loadProfiles);
+    }
+
+    function recordCommand(op) {
+        if (closing || recordBusy)
+            return;
+        recordBusy = true;
+        recordOp = op;
+        recordRequest.command = ["/usr/bin/env", executable, "--control", "record-" + op];
+        recordRequest.running = true;
+    }
+
+    // All three record-* commands print a report: {active, current, last}. `current` is the live
+    // recording; `last` is the most recent finished one, which includes a recording that ended by
+    // itself (the game exited), so an idle poll still delivers its summary.
+    function finishRecord(code, status) {
+        recordBusy = false;
+        if (closing)
+            return;
+        const poll = recordOp === "status";
+        let report = null;
+        let problem = "";
+        if (code !== 0 || status !== 0) {
+            problem = missing(code) || recordError.text.trim() || "錄製指令執行失敗，請更新 Vitals Monitor 執行檔。";
+        } else {
+            try {
+                report = JSON.parse(recordOutput.text);
+            } catch (error) {
+                report = null;
+            }
+            // A stopped service has no recording; it is reported as an idle, empty report.
+            if (report && report.service === "stopped")
+                report = {
+                    active: false,
+                    current: null,
+                    last: null
+                };
+            if (!report || typeof report.active !== "boolean")
+                problem = "錄製回覆格式不相容，請更新 Vitals Monitor 執行檔。";
+        }
+        if (problem) {
+            // Never keep showing "recording" that cannot be confirmed. A failed poll only reports
+            // when no action error is on screen, so it cannot replace a meaningful one.
+            recording = null;
+            if (!poll || recordMessage === "" || recordMessageFromStatus) {
+                recordFailed = true;
+                recordMessage = problem;
+                recordMessageFromStatus = poll;
+            }
+            return;
+        }
+        recording = report.active ? (report.current ?? {}) : null;
+        recordSummary = report.last ?? null;
+        // A good poll clears only a failed poll's message; an action's message stays until the
+        // next action replaces it.
+        if (!poll || recordMessageFromStatus) {
+            recordMessage = "";
+            recordFailed = false;
+            recordMessageFromStatus = false;
         }
     }
 
@@ -292,6 +430,7 @@ Item {
         }
         onExited: (code, status) => session.finishStatus(code, status)
     }
+
     Process {
         id: gpuRequest
         stdout: StdioCollector {
@@ -303,4 +442,25 @@ Item {
         onExited: (code, status) => session.finishGpus(code, status)
     }
 
+    Process {
+        id: profileRequest
+        stdout: StdioCollector {
+            id: profileOutput
+        }
+        stderr: StdioCollector {
+            id: profileError
+        }
+        onExited: (code, status) => session.finishProfile(code, status)
+    }
+
+    Process {
+        id: recordRequest
+        stdout: StdioCollector {
+            id: recordOutput
+        }
+        stderr: StdioCollector {
+            id: recordError
+        }
+        onExited: (code, status) => session.finishRecord(code, status)
+    }
 }

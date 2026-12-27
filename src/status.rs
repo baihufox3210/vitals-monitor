@@ -5,6 +5,7 @@
 //! Later features add fields (every field has a default, and `version` says which fields to
 //! expect), so consumers should ignore what they do not know.
 
+use crate::recording::{RecordingStatus, RecordingSummary};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,8 @@ pub struct Process {
     pub mode: &'static str,
     pub name: Option<String>,
     pub pid: Option<u32>,
+    /// Steam app ID of the tracked process, when it has one.
+    pub steam_app_id: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -86,7 +89,27 @@ pub struct Frames {
     pub output: Option<Origin>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// Which per-game profile shapes the HUD right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ProfileState {
+    /// The applied profile; `None` means the global settings are in effect.
+    pub active: Option<String>,
+    /// `steam_app_id` or `executable`.
+    pub matched_by: Option<&'static str>,
+    /// Why profiles cannot be used (for example an unreadable store); global settings apply.
+    pub error: Option<String>,
+}
+
+/// What `record-start`, `record-stop`, `record-status` print, and `Status::recording`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RecordingReport {
+    pub active: bool,
+    pub current: Option<RecordingStatus>,
+    /// The most recent finished recording since the HUD service started.
+    pub last: Option<RecordingSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct Status {
     pub version: u32,
     pub unix_ms: u64,
@@ -97,6 +120,8 @@ pub struct Status {
     pub ngx: Source<NgxState>,
     pub gnumon: Source<GnumonState>,
     pub frames: Frames,
+    pub profile: ProfileState,
+    pub recording: RecordingReport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -180,7 +205,74 @@ impl Status {
             self.ngx_row(),
             self.gnumon_row(),
             self.frames_row(),
+            self.profile_row(),
+            self.recording_row(),
         ]
+    }
+
+    fn profile_row(&self) -> Row {
+        let p = &self.profile;
+        let (level, text) = match (&p.active, &p.error) {
+            (Some(name), _) => (
+                Level::Ok,
+                format!(
+                    "使用「{name}」（{}）",
+                    if p.matched_by == Some("steam_app_id") {
+                        "依 Steam ID 符合"
+                    } else {
+                        "依執行檔名稱符合"
+                    }
+                ),
+            ),
+            (None, Some(error)) => (
+                Level::Warn,
+                format!("無法讀取設定檔，改用全域設定：{error}"),
+            ),
+            (None, None) => (Level::Info, "沒有符合的遊戲設定檔，使用全域設定。".into()),
+        };
+        Row {
+            label: "遊戲設定檔",
+            text,
+            level,
+        }
+    }
+
+    fn recording_row(&self) -> Row {
+        let r = &self.recording;
+        let (level, text) = match (&r.current, &r.last) {
+            (Some(now), _) => (
+                if now.error.is_some() || now.truncated {
+                    Level::Warn
+                } else {
+                    Level::Ok
+                },
+                format!(
+                    "錄製中：{} 筆，已 {}（{}）{}",
+                    now.samples,
+                    age(now.elapsed_ms),
+                    now.csv_path,
+                    match (&now.error, now.truncated) {
+                        (Some(e), _) => format!(" 寫入失敗：{e}"),
+                        (None, true) => " 已達筆數上限，不再記錄。".into(),
+                        _ => String::new(),
+                    }
+                ),
+            ),
+            (None, Some(last)) => (
+                if last.status == "completed" {
+                    Level::Info
+                } else {
+                    Level::Warn
+                },
+                format!("上次錄製：{} 筆（{}）", last.samples, last.csv_path),
+            ),
+            (None, None) => (Level::Info, "未錄製。".into()),
+        };
+        Row {
+            label: "錄製",
+            text,
+            level,
+        }
     }
 
     pub fn report(self) -> Report {
@@ -348,6 +440,7 @@ mod tests {
                 mode: "target",
                 name: Some("Game.exe".into()),
                 pid: Some(4242),
+                steam_app_id: None,
             },
             ngx: Source::new(NgxState::Ok, "/log").sampled(Some(1500)),
             gnumon: Source::new(GnumonState::NoRing, "/bin/gnumon"),
@@ -356,6 +449,8 @@ mod tests {
                 native: Some(Origin::Ngx),
                 output: Some(Origin::NgxEstimate),
             },
+            profile: ProfileState::default(),
+            recording: RecordingReport::default(),
         }
     }
 
@@ -378,6 +473,7 @@ mod tests {
             mode: "target",
             name: Some("Game.exe".into()),
             pid: None,
+            steam_app_id: None,
         };
         assert!(s.rows()[0].text.contains("找不到「Game.exe」"));
         s.process.detection = Detection::Inactive;
@@ -411,6 +507,42 @@ mod tests {
         assert_eq!(json["version"], 1);
         assert_eq!(json["process"]["pid"], 4242);
         assert_eq!(json["frames"]["output"], "ngx_estimate");
-        assert_eq!(json["rows"].as_array().unwrap().len(), 4);
+        assert_eq!(json["rows"].as_array().unwrap().len(), 6);
+        assert_eq!(json["recording"]["active"], false);
+        assert!(json["recording"]["last"].is_null());
+        assert!(json["profile"]["active"].is_null());
+    }
+
+    #[test]
+    fn profile_and_recording_rows_say_what_is_in_effect() {
+        let mut s = base();
+        assert_eq!(s.rows()[4].level, Level::Info);
+        assert!(s.rows()[4].text.contains("全域"));
+        s.profile = ProfileState {
+            active: Some("Wuwa".into()),
+            matched_by: Some("steam_app_id"),
+            error: None,
+        };
+        assert!(s.rows()[4].text.contains("Wuwa") && s.rows()[4].text.contains("Steam ID"));
+        s.profile = ProfileState {
+            error: Some("corrupt".into()),
+            ..ProfileState::default()
+        };
+        assert_eq!(s.rows()[4].level, Level::Warn);
+        assert_eq!(s.rows()[5].text, "未錄製。");
+        s.recording = RecordingReport {
+            active: true,
+            current: Some(RecordingStatus {
+                csv_path: "/s/a.csv".into(),
+                game: Some("Game.exe".into()),
+                elapsed_ms: 5000,
+                samples: 4,
+                truncated: false,
+                error: None,
+            }),
+            last: None,
+        };
+        assert!(s.rows()[5].text.contains("4 筆") && s.rows()[5].text.contains("/s/a.csv"));
+        assert_eq!(s.rows()[5].level, Level::Ok);
     }
 }

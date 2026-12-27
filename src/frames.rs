@@ -3,7 +3,7 @@ use std::{
     fmt::Write as _,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant, SystemTime},
 };
@@ -65,7 +65,18 @@ pub struct FrameTail {
     bytes: Vec<u8>,
     scratch: Vec<f64>,
     health: TailHealth,
+    /// Whether rows read from now on are also kept as raw values for a recording.
+    collect: bool,
+    /// When collection began, while no file had been opened yet. A file created after that is new
+    /// in its entirety; one that was already there is history.
+    collect_since: Option<SystemTime>,
+    /// Raw frame times (ms) first read by the latest `sample`; empty unless `collect` is on.
+    fresh: Vec<f64>,
 }
+
+/// The most raw frame times one `sample` keeps; a read is at most `MAX_READ` bytes, so this is
+/// only a guard against a pathological file.
+const MAX_FRESH: usize = 8192;
 
 /// Why the last sample produced nothing. Kept for the diagnostics view; it costs one assignment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,11 +195,31 @@ impl FrameTail {
         self.health
     }
 
+    /// Starts or stops keeping raw frame times for a recording. Rows already read, and rows of a
+    /// file that was already there when it was first opened, are history and never reported;
+    /// call `sample` first so rows that arrived before the recording are consumed unkept.
+    pub fn collect_raw(&mut self, on: bool) {
+        self.collect = on;
+        self.collect_since = (on && self.file.is_none()).then(SystemTime::now);
+        self.fresh.clear();
+        if !on {
+            self.fresh = Vec::new();
+        }
+    }
+
+    /// Raw frame times (ms) that the latest `sample` read for the first time.
+    pub fn new_frame_times(&self) -> &[f64] {
+        &self.fresh
+    }
+
     pub fn sample(&mut self, path: &Path) -> Option<Frames> {
+        self.fresh.clear();
         self.health.fault = Fault::NoData;
         let frames = self.read(path);
         self.health.ok = frames.is_some();
-        if frames.is_some() {
+        if frames
+            .is_some_and(|sample| self.health.last_ok.is_none() || sample.batch_peak_ms.is_some())
+        {
             self.health.last_ok = Some(Instant::now());
         }
         frames
@@ -207,15 +238,37 @@ impl FrameTail {
             }
             Err(_) => return self.fail(Fault::Unreadable),
         };
+        if !meta.is_file() {
+            return self.fail(Fault::Unreadable);
+        }
         let id = (meta.dev(), meta.ino());
+        let mut keep = self.collect;
         if self.file.is_none()
             || self.id != id
             || meta.len() < self.offset
             || meta.len().saturating_sub(self.offset) > MAX_READ
         {
-            let Ok(mut file) = File::open(path) else {
+            // The path can be replaced after the initial check. Opening it non-blocking keeps
+            // a FIFO from stalling the HUD before we can inspect the opened descriptor.
+            let Ok(mut file) = File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+            else {
                 return self.fail(Fault::Unreadable);
             };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                return self.fail(Fault::Unreadable);
+            }
+            // A file followed before is read from where it was left, so what comes now is new. The
+            // first look at an existing file is history, unless it was created after collection
+            // began (a filesystem without creation times counts it as history).
+            keep &= self.file.is_some()
+                || self
+                    .collect_since
+                    .zip(meta.created().ok())
+                    .is_some_and(|(since, created)| created >= since);
+            self.collect_since = None;
             self.offset = meta.len().saturating_sub(TAIL);
             if file.seek(SeekFrom::Start(self.offset)).is_err() {
                 return self.fail(Fault::Unreadable);
@@ -338,6 +391,9 @@ impl FrameTail {
                 batch_peak = None;
             }
             self.saw_frame_row = true;
+            if keep && self.fresh.len() < MAX_FRESH {
+                self.fresh.push(dt);
+            }
             self.samples.push_back(FrameSample {
                 t,
                 dt,
@@ -475,6 +531,25 @@ const STEAM_RUNTIME: &[&str] = &[
 struct Identity {
     pid: u32,
     start: u64,
+}
+
+/// A tracked game process: its identity, executable basename and Steam app ID (0 when unknown).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Game {
+    process: Identity,
+    pub exe: String,
+    pub steam_app_id: u32,
+}
+
+impl Game {
+    pub fn pid(&self) -> u32 {
+        self.process.pid
+    }
+
+    /// Stable for this process only: a reused PID has a different start time.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.process.pid, self.process.start)
+    }
 }
 
 /// A live same-user `reaper SteamLaunch AppId=N` process.
@@ -697,13 +772,37 @@ impl GameProbe {
             .max_by_key(Candidate::rank)
     }
 
-    /// The executable name of `pid`, for display. One small read; only diagnostics ask for it.
-    pub fn name(&mut self, pid: u32) -> Option<String> {
+    /// Whether `game` is still the same process instance (one `/proc` read).
+    pub fn still(&mut self, game: &Game) -> bool {
+        self.identity(game.process.pid)
+            .is_some_and(|(process, _)| process == game.process)
+    }
+
+    /// Who `pid` is: executable, Steam app and start time. A few small `/proc` reads, so callers
+    /// ask when the process changes rather than on every tick.
+    pub fn identify(&mut self, pid: u32) -> Option<Game> {
+        let (process, _) = self.identity(pid)?;
         if !self.read(pid, "cmdline", CMDLINE_LIMIT) {
             return None;
         }
-        let name = String::from_utf8_lossy(basename(argv0(&self.buf))).into_owned();
-        (!name.is_empty()).then_some(name)
+        let exe = String::from_utf8_lossy(basename(argv0(&self.buf))).into_owned();
+        if exe.is_empty() {
+            return None;
+        }
+        let known = self
+            .detected
+            .filter(|c| c.process == process)
+            .and_then(|c| c.launch.map(|l| l.app));
+        let app = known.or_else(|| {
+            self.read(pid, "environ", ENVIRON_LIMIT)
+                .then(|| environ_app(&self.buf))
+                .flatten()
+        });
+        Some(Game {
+            process,
+            exe,
+            steam_app_id: app.and_then(|id| u32::try_from(id).ok()).unwrap_or(0),
+        })
     }
 
     pub fn find(&mut self, target: &str) -> Option<u32> {
@@ -937,6 +1036,49 @@ mod probe_tests {
     }
 
     #[test]
+    fn identifies_exe_steam_app_and_process_instance() {
+        let proc = desktop("identify");
+        proc.add(599, LAUNCH, APP, 9, 1)
+            .add(600, &["/games/game.x86_64"], APP, 10, 500)
+            .add(700, &["Z:\\g\\Plain.exe"], &[], 11, 100)
+            .add(
+                701,
+                &["Z:\\g\\Proton.exe"],
+                &["A=b", "STEAM_COMPAT_APP_ID=77"],
+                12,
+                100,
+            )
+            .add(
+                702,
+                &["Z:\\g\\Huge.exe"],
+                &["SteamAppId=99999999999"],
+                13,
+                100,
+            );
+        let mut probe = proc.probe();
+        assert_eq!(probe.find_any(&[]), Some(600));
+        let native = probe.identify(600).unwrap();
+        assert_eq!(
+            (native.exe.as_str(), native.steam_app_id),
+            ("game.x86_64", 1234)
+        );
+        let plain = probe.identify(700).unwrap();
+        assert_eq!((plain.exe.as_str(), plain.steam_app_id), ("Plain.exe", 0));
+        assert_eq!(probe.identify(701).unwrap().steam_app_id, 77);
+        assert_eq!(
+            probe.identify(702).unwrap().steam_app_id,
+            0,
+            "does not fit u32"
+        );
+        assert!(probe.identify(9999).is_none());
+        // The same PID started again is a different process.
+        proc.add(700, &["Z:\\g\\Plain.exe"], &[], 50, 100);
+        let again = probe.identify(700).unwrap();
+        assert_eq!(again.pid(), plain.pid());
+        assert_ne!(again.key(), plain.key());
+    }
+
+    #[test]
     fn named_target_matching_is_unchanged() {
         let proc = desktop("named");
         proc.add(
@@ -962,6 +1104,62 @@ mod tests {
         fs::{self, OpenOptions},
         io::Write,
     };
+
+    #[test]
+    fn raw_frame_times_are_only_new_rows_and_only_when_collecting() {
+        let dir = std::env::temp_dir().join(format!("vitals-monitor-raw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("timing");
+        let mut tail = FrameTail::default();
+
+        // Not collecting: nothing is kept.
+        fs::write(&path, "1 16 16 - - 0\n2 32 16 - - 0\n").unwrap();
+        tail.sample(&path).unwrap();
+        assert!(tail.new_frame_times().is_empty());
+
+        // Collection starts after the history was read.
+        tail.collect_raw(true);
+        tail.sample(&path).unwrap();
+        assert!(tail.new_frame_times().is_empty(), "history is excluded");
+        let mut writer = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(writer, "3 50 18 - - 0\n4 70 20 - - 0").unwrap();
+        tail.sample(&path).unwrap();
+        assert_eq!(tail.new_frame_times(), [18., 20.]);
+        tail.sample(&path).unwrap();
+        assert!(
+            tail.new_frame_times().is_empty(),
+            "nothing is reported twice"
+        );
+
+        tail.collect_raw(false);
+        writeln!(writer, "5 90 20 - - 0").unwrap();
+        tail.sample(&path).unwrap();
+        assert!(tail.new_frame_times().is_empty());
+
+        // A tail that never opened the file: an existing file is history on first sight...
+        let mut late = FrameTail::default();
+        late.collect_raw(true);
+        late.sample(&path).unwrap();
+        assert!(late.new_frame_times().is_empty());
+        // ...but a file that appears after collection began is entirely new.
+        let created = dir.join("created");
+        let mut early = FrameTail::default();
+        early.collect_raw(true);
+        assert!(early.sample(&created).is_none());
+        // File timestamps come from a coarse clock.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(&created, "1 10 10 - - 0\n2 25 15 - - 0\n").unwrap();
+        early.sample(&created).unwrap();
+        assert_eq!(early.new_frame_times(), [10., 15.]);
+        // A replaced file is followed from the start and is new too.
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, "1 8 8 - - 0\n").unwrap();
+        fs::rename(replacement, &created).unwrap();
+        early.sample(&created).unwrap();
+        assert_eq!(early.new_frame_times(), [8.]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn live_tail_ignores_partial_lines_and_drops_old_session() {

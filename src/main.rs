@@ -4,6 +4,8 @@ mod frames;
 mod gnumon;
 mod hover;
 mod overlay;
+mod profiles;
+mod recording;
 mod settings;
 mod status;
 mod system;
@@ -48,6 +50,7 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Some("--profiles") => std::process::exit(profiles::run(args)),
         Some("--hud") => std::process::exit(dms::run(&["vitals-monitor".into(), "serve".into()])),
         Some("--control") => {
             let mut command = vec!["vitals-monitor".into(), "control".into()];
