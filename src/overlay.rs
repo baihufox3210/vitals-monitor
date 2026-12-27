@@ -1,8 +1,9 @@
 use crate::{
     config::{Config, Metric, Tile},
-    frames::{FrameTail, GameProbe},
-    gnumon::Gnumon,
+    frames::{self, FrameTail, GameProbe},
+    gnumon::{self, Gnumon},
     hover::Hover,
+    status::{self, Detection, GnumonState, NgxState, Origin, Process, Source, Status},
     system::System,
 };
 use gtk::{
@@ -69,6 +70,8 @@ pub struct Overlay {
     hover: Rc<Hover>,
     captured: Option<bool>,
     built: Option<Layout>,
+    /// Where the FPS tile's numbers came from at the last sample, for diagnostics.
+    origin: status::Frames,
 }
 
 impl Overlay {
@@ -125,6 +128,7 @@ impl Overlay {
             hover,
             captured: None,
             built: None,
+            origin: status::Frames::default(),
         }));
 
         let weak = Rc::downgrade(&overlay);
@@ -165,6 +169,93 @@ impl Overlay {
         Self::configure(this, config);
     }
 
+    /// A copy of what the HUD already knows, built when a diagnostics view asks. It reads no
+    /// files and starts nothing; the only I/O is one small `/proc` read to name a detected game.
+    pub fn status(&mut self) -> Status {
+        let sampling = self.sampler.is_some();
+        let active = self.config.overlay || self.preview;
+        let auto = self.config.auto_detect;
+        let name = match self.pid {
+            Some(pid) if auto => self.probe.name(pid),
+            _ if auto => None,
+            _ => Some(self.config.target.clone()),
+        };
+        let detection = match (active, self.pid) {
+            (false, _) => Detection::Inactive,
+            (true, None) => Detection::Searching,
+            (true, Some(_)) => Detection::Found,
+        };
+        let wants_frames = [
+            Metric::Fps,
+            Metric::FrameTime,
+            Metric::FrameStats,
+            Metric::Dlss,
+        ]
+        .into_iter()
+        .any(|m| self.config.wants(m));
+        let wants_output =
+            self.config.wants(Metric::Fps) && self.config.wants_field(Metric::Fps, "output");
+        let ms = |t: std::time::Duration| t.as_millis() as u64;
+
+        let tail = self.tail.health();
+        let ngx_state = if !wants_frames {
+            NgxState::NotRequested
+        } else if self.pid.is_none() {
+            NgxState::WaitingForGame
+        } else if !sampling {
+            NgxState::Idle
+        } else if tail.ok {
+            NgxState::Ok
+        } else {
+            match tail.fault {
+                frames::Fault::Missing => NgxState::Missing,
+                frames::Fault::Unreadable => NgxState::Unreadable,
+                frames::Fault::Stale(_) => NgxState::Stale,
+                frames::Fault::NoData => NgxState::NoData,
+            }
+        };
+        let mut ngx = Source::new(ngx_state, &self.config.timing_path)
+            .sampled(tail.last_ok.map(|t| ms(t.elapsed())));
+        if let (NgxState::Stale, frames::Fault::Stale(idle)) = (ngx_state, tail.fault) {
+            ngx.file_age_ms = Some(ms(idle));
+        }
+
+        let capture = self.gnumon.health();
+        let gnumon_state = if !wants_output {
+            GnumonState::NotRequested
+        } else if self.pid.is_none() {
+            GnumonState::WaitingForGame
+        } else if !sampling {
+            GnumonState::Idle
+        } else if capture.ok {
+            GnumonState::Ok
+        } else {
+            match capture.fault {
+                gnumon::Fault::Unavailable => GnumonState::Unavailable,
+                gnumon::Fault::NoRing => GnumonState::NoRing,
+                gnumon::Fault::NoData => GnumonState::NoData,
+            }
+        };
+        let gnumon = Source::new(gnumon_state, &self.config.gnumon)
+            .sampled(capture.last_ok.map(|t| ms(t.elapsed())));
+
+        Status {
+            version: status::VERSION,
+            unix_ms: status::now_ms(),
+            sampling,
+            preview: self.preview,
+            process: Process {
+                detection,
+                mode: if auto { "auto" } else { "target" },
+                name,
+                pid: self.pid,
+            },
+            ngx,
+            gnumon,
+            frames: self.origin,
+        }
+    }
+
     fn refresh(this: &Rc<RefCell<Self>>) {
         let mut hud = this.borrow_mut();
         let pid = if hud.config.overlay || hud.preview {
@@ -190,6 +281,7 @@ impl Overlay {
             hud.tail = FrameTail::default();
             hud.history.borrow_mut().clear();
             hud.gnumon.stop();
+            hud.origin = status::Frames::default();
         }
         let visible =
             hud.preview || (hud.config.overlay && (!hud.config.auto_show || pid.is_some()));
@@ -240,6 +332,7 @@ impl Overlay {
         self.history.borrow_mut().clear();
         self.last_system = None;
         self.captured = None;
+        self.origin = status::Frames::default();
         #[cfg(target_env = "gnu")]
         unsafe {
             libc::malloc_trim(0);
@@ -415,6 +508,19 @@ impl Overlay {
                     (false, false) => "--".into(),
                 };
                 set(label, &text);
+                self.origin = status::Frames {
+                    shown: true,
+                    native: (want_native && frames.is_some()).then_some(Origin::Ngx),
+                    output: if !want_output {
+                        None
+                    } else if capture.is_some() {
+                        Some(Origin::Gnumon)
+                    } else {
+                        frames
+                            .and_then(|f| f.generated)
+                            .map(|_| Origin::NgxEstimate)
+                    },
+                };
                 if self.captured != Some(capture.is_some()) {
                     self.captured = Some(capture.is_some());
                     label.set_tooltip_text(Some(if capture.is_some() {
@@ -425,6 +531,7 @@ impl Overlay {
                 }
             } else {
                 self.gnumon.stop();
+                self.origin = status::Frames::default();
             }
             if let Some(label) = self.labels.get(&Metric::FrameStats) {
                 let want_p50 = self.config.wants_field(Metric::FrameStats, "p50");
@@ -560,6 +667,7 @@ impl Overlay {
             }
         } else {
             self.gnumon.stop();
+            self.origin = status::Frames::default();
         }
         if self
             .last_system

@@ -2,13 +2,14 @@ use crate::{
     config::{Config, Metric, Tile},
     dms::stylesheet,
     overlay::Overlay,
+    status::{Level, Row},
 };
 use gtk::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, CssProvider,
     DropDown, Entry, FlowBox, Frame, Label, ListBox, ListBoxRow, Orientation, ScrolledWindow,
     SpinButton, TextView, gdk, glib, prelude::*,
 };
-use std::{cell::RefCell, collections::HashSet, rc::Rc};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 
 const THEME: &str = include_str!("theme.css");
 
@@ -417,6 +418,7 @@ pub fn open(app: &Application) {
     }
     let active_css = Rc::new(RefCell::new(custom));
     let overlay = Overlay::new(app, config.clone());
+    let overlay_for_diagnostics = overlay.clone();
     if let Ok(hud) = &overlay {
         Overlay::configure(hud, config.clone());
     }
@@ -552,6 +554,9 @@ pub fn open(app: &Application) {
     );
     note.set_wrap(true);
     sources.append(&note);
+    sources.append(&label("診斷", "group-title"));
+    let (diagnostics, cells) = diagnostics_group();
+    sources.append(&diagnostics);
     add_page(&stack, &sources, "sources", "來源");
 
     let footer = GtkBox::new(Orientation::Horizontal, 10);
@@ -591,24 +596,30 @@ pub fn open(app: &Application) {
         }
     });
 
-    let read_draft = Rc::new(move || Config {
-        tiles: tiles.borrow().clone(),
-        columns: columns.value_as_int() as u32,
-        width: width.value_as_int(),
-        x: x.value_as_int(),
-        y: y.value_as_int(),
-        corner: corner.selected().min(3),
-        hover_hide: hide.is_active(),
-        overlay: enabled.is_active(),
-        auto_show: auto.is_active(),
-        auto_detect: false,
-        css: buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string(),
-        target: target.text().trim().to_string(),
-        timing_path: timing.text().trim().to_string(),
-        gnumon: gnumon.text().trim().to_string(),
-        blacklist: Vec::new(),
+    // What the widgets were last loaded or saved from. A draft is compared against it, so only
+    // settings this window's user actually edited are saved; the rest (including the blacklist and
+    // auto-detect, which this window has no controls for) are never rewritten from a stale copy.
+    let shown = Rc::new(RefCell::new(config.clone()));
+    let read_draft = Rc::new({
+        let shown = Rc::clone(&shown);
+        move || Config {
+            tiles: tiles.borrow().clone(),
+            columns: columns.value_as_int() as u32,
+            width: width.value_as_int(),
+            x: x.value_as_int(),
+            y: y.value_as_int(),
+            corner: corner.selected().min(3),
+            hover_hide: hide.is_active(),
+            overlay: enabled.is_active(),
+            auto_show: auto.is_active(),
+            css: buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .to_string(),
+            target: target.text().trim().to_string(),
+            timing_path: timing.text().trim().to_string(),
+            gnumon: gnumon.text().trim().to_string(),
+            ..shown.borrow().clone()
+        }
     });
     let applied = Rc::new(RefCell::new(config));
     let preview_on = Rc::new(std::cell::Cell::new(false));
@@ -625,12 +636,21 @@ pub fn open(app: &Application) {
         let read_draft = Rc::clone(&read_draft);
         let preview_style = Rc::clone(&style);
         let status = status.clone();
+        let shown = Rc::clone(&shown);
         preview.connect_clicked(move |button| {
             let enabled = !showing.get();
             let config = if enabled {
-                read_draft()
+                // The draft's edits laid over the file as it is now.
+                let patch = shown.borrow().changes(&read_draft());
+                match Config::preview(&patch) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        status.set_text(&format!("無法預覽：{error}"));
+                        return;
+                    }
+                }
             } else {
-                state.borrow().clone()
+                on_disk(&state)
             };
             match stylesheet(&config.css) {
                 Ok(provider) => preview_style(provider),
@@ -660,7 +680,7 @@ pub fn open(app: &Application) {
         let preview = preview.clone();
         window.connect_hide(move |_| {
             if showing.replace(false) {
-                let config = state.borrow().clone();
+                let config = on_disk(&state);
                 if let Ok(provider) = stylesheet(&config.css) {
                     style(provider);
                 }
@@ -671,25 +691,31 @@ pub fn open(app: &Application) {
     }
 
     save.connect_clicked(move |_| {
-        let next = read_draft();
-        if next.target.is_empty() {
+        let draft = read_draft();
+        if draft.target.is_empty() {
             status.set_text("請輸入遊戲執行檔名稱。");
             return;
         }
-        let provider = match stylesheet(&next.css) {
-            Ok(provider) => provider,
+        let patch = shown.borrow().changes(&draft);
+        // The draft stays in the window whatever happens below; only a successful save moves on.
+        if patch.contains_key("css")
+            && let Err(error) = stylesheet(&draft.css)
+        {
+            status.set_text(&format!("CSS 語法有誤：{error}"));
+            status.set_tooltip_text(Some(&error));
+            return;
+        }
+        let next = match Config::update(&patch) {
+            Ok(saved) => saved,
             Err(error) => {
-                status.set_text(&format!("CSS 語法有誤：{error}"));
-                status.set_tooltip_text(Some(&error));
+                status.set_text(&format!("無法儲存設定：{error}"));
+                status.set_tooltip_text(Some(&error.to_string()));
                 return;
             }
         };
-        if let Err(error) = next.save() {
-            status.set_text(&format!("無法儲存設定：{error}"));
-            status.set_tooltip_text(Some(&error.to_string()));
-            return;
-        }
-        style(provider);
+        *shown.borrow_mut() = draft;
+        // What the HUD shows is what is on disk, which may include another editor's changes.
+        style(stylesheet(&next.css).unwrap_or_else(|_| stylesheet("").expect("empty CSS")));
         if let Ok(hud) = &overlay {
             Overlay::set_preview(hud, false, next.clone());
         }
@@ -709,7 +735,112 @@ pub fn open(app: &Application) {
         });
         status.set_tooltip_text(None);
     });
+    watch_diagnostics(&window, &stack, cells, overlay_for_diagnostics);
     window.present();
+}
+
+/// The settings now on disk. A preview ends by restoring them, not the copy from when the window
+/// opened, which another editor may have replaced since.
+fn on_disk(fallback: &Rc<RefCell<Config>>) -> Config {
+    let config = Config::load().unwrap_or_else(|_| fallback.borrow().clone());
+    *fallback.borrow_mut() = config.clone();
+    config
+}
+
+type DiagnosticRows = Vec<(Label, Label)>;
+
+fn diagnostics_group() -> (GtkBox, DiagnosticRows) {
+    let group = GtkBox::new(Orientation::Vertical, 8);
+    group.add_css_class("settings-group");
+    let cells = (0..4)
+        .map(|_| {
+            let row = GtkBox::new(Orientation::Horizontal, 12);
+            let name = label("", "diag-label");
+            name.set_valign(Align::Start);
+            let text = label("", "muted");
+            text.set_wrap(true);
+            text.set_hexpand(true);
+            text.set_selectable(true);
+            row.append(&name);
+            row.append(&text);
+            group.append(&row);
+            (name, text)
+        })
+        .collect();
+    (group, cells)
+}
+
+fn render_diagnostics(cells: &DiagnosticRows, rows: &[Row]) {
+    for (i, (name, text)) in cells.iter().enumerate() {
+        let row = rows.get(i);
+        let (label, body) = row.map_or(("", ""), |r| (r.label, r.text.as_str()));
+        if name.text() != label {
+            name.set_text(label);
+        }
+        if text.text() != body {
+            text.set_text(body);
+        }
+        for (class, level) in [("diag-ok", Level::Ok), ("diag-warn", Level::Warn)] {
+            if row.is_some_and(|r| r.level == level) {
+                text.add_css_class(class);
+            } else {
+                text.remove_css_class(class);
+            }
+        }
+    }
+}
+
+/// Refreshes the diagnostics once a second, and only while they can be seen: this window is
+/// showing and the sources page is the one in front. Otherwise no timer exists.
+fn watch_diagnostics(
+    window: &ApplicationWindow,
+    stack: &gtk::Stack,
+    cells: DiagnosticRows,
+    overlay: Result<Rc<RefCell<Overlay>>, &'static str>,
+) {
+    let timer = Rc::new(RefCell::new(None::<glib::SourceId>));
+    let refresh = Rc::new(move || {
+        let rows = match &overlay {
+            Ok(hud) => hud.borrow_mut().status().rows(),
+            Err(reason) => vec![Row {
+                label: "狀態",
+                text: format!("面板無法使用，無法診斷：{reason}"),
+                level: Level::Warn,
+            }],
+        };
+        render_diagnostics(&cells, &rows);
+    });
+    let sync = {
+        let (window, stack) = (window.downgrade(), stack.downgrade());
+        Rc::new(move || {
+            let visible = window.upgrade().zip(stack.upgrade()).is_some_and(|(w, s)| {
+                w.is_visible() && s.visible_child_name().is_some_and(|n| n == "sources")
+            });
+            let mut timer = timer.borrow_mut();
+            match (visible, timer.is_some()) {
+                (true, false) => {
+                    refresh();
+                    let refresh = Rc::clone(&refresh);
+                    *timer = Some(glib::timeout_add_local(Duration::from_secs(1), move || {
+                        refresh();
+                        glib::ControlFlow::Continue
+                    }));
+                }
+                (false, true) => {
+                    if let Some(id) = timer.take() {
+                        id.remove();
+                    }
+                }
+                _ => (),
+            }
+        })
+    };
+    let on_page = Rc::clone(&sync);
+    stack.connect_visible_child_name_notify(move |_| on_page());
+    let on_window = Rc::clone(&sync);
+    window.connect_visible_notify(move |_| on_window());
+    // `present` maps the window after this returns.
+    glib::idle_add_local_once(move || sync());
 }
 
 fn add_page(stack: &gtk::Stack, page: &GtkBox, name: &str, title: &str) {

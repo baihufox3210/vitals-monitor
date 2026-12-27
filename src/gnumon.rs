@@ -7,8 +7,29 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// What the last sample found, for the diagnostics view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fault {
+    #[default]
+    NoData,
+    /// The CLI could not be started.
+    Unavailable,
+    /// The game has not created GNUMON's capture ring.
+    NoRing,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Health {
+    pub fault: Fault,
+    /// When the current game process last produced a frame rate.
+    pub last_ok: Option<Instant>,
+    /// Whether the last sample returned a frame rate.
+    pub ok: bool,
+}
+
 #[derive(Default)]
 pub struct Gnumon {
+    health: Health,
     child: Option<Child>,
     pid: Option<u32>,
     buffer: Vec<u8>,
@@ -18,7 +39,17 @@ pub struct Gnumon {
 }
 
 impl Gnumon {
+    pub fn health(&self) -> Health {
+        self.health
+    }
+
     pub fn sample(&mut self, path: &Path, pid: Option<u32>) -> Option<f64> {
+        let fps = self.read(path, pid);
+        self.health.ok = fps.is_some();
+        fps
+    }
+
+    fn read(&mut self, path: &Path, pid: Option<u32>) -> Option<f64> {
         if self.pid != pid
             || self
                 .child
@@ -32,23 +63,36 @@ impl Gnumon {
             if self.child.is_some() {
                 self.stop();
             }
+            self.health.fault = Fault::NoRing;
             return None;
+        }
+        if self.health.fault == Fault::NoRing {
+            self.health.fault = Fault::NoData;
         }
         if self.child.is_none() && self.retry.is_none_or(|t| t <= Instant::now()) {
             self.retry = Some(Instant::now() + Duration::from_secs(2));
-            let child = Command::new(path)
+            let Ok(child) = Command::new(path)
                 .args(["--pid", &pid.to_string(), "--output_stdout"])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .stdout(Stdio::piped())
                 .spawn()
-                .ok()?;
-            let fd = child.stdout.as_ref()?.as_raw_fd();
+            else {
+                self.health.fault = Fault::Unavailable;
+                return None;
+            };
+            let Some(fd) = child.stdout.as_ref().map(AsRawFd::as_raw_fd) else {
+                crate::system::reap(child);
+                self.health.fault = Fault::Unavailable;
+                return None;
+            };
             // ChildStdout owns this descriptor. Read without blocking the GTK event loop.
             if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
                 crate::system::reap(child);
+                self.health.fault = Fault::Unavailable;
                 return None;
             }
+            self.health.fault = Fault::NoData;
             self.pid = Some(pid);
             self.child = Some(child);
         }
@@ -79,6 +123,7 @@ impl Gnumon {
                     .filter(|n| n.is_finite() && *n > 0.)
                 {
                     self.latest = Some((Instant::now(), fps));
+                    self.health.last_ok = Some(Instant::now());
                 }
             }
             self.buffer.drain(..=end);
@@ -97,6 +142,8 @@ impl Gnumon {
         }
         self.pid = None;
         self.latest = None;
+        // The fault stays: a failed start leaves no child, and the next sample stops again.
+        self.health.last_ok = None;
         self.column = None;
         self.buffer.clear();
     }

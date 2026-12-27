@@ -24,6 +24,23 @@ Item {
     property bool closing: false
     readonly property bool busy: operation !== ""
     readonly property ListModel blacklist: ListModel {}
+    // What the installed binary can do, from its --read-config reply. Without "patch" every
+    // request carries the complete settings, as the original protocol required.
+    property var capabilities: []
+    // Settings this page has edited since it last applied. With "patch", only these are sent, so
+    // an apply never rewrites what another editor changed.
+    property var touched: ({})
+    // Latest `--control status` reply while a diagnostics view is polling, else null.
+    property var diagnostics: null
+    property bool diagnosticsBusy: false
+
+    function touch(key) {
+        if (!touched[key])
+            touched = Object.assign({}, touched, {
+                [key]: true
+            });
+        dirty = true;
+    }
 
     function patch(key, value) {
         if (!draft || draft[key] === value)
@@ -31,7 +48,7 @@ Item {
         draft = Object.assign({}, draft, {
             [key]: value
         });
-        dirty = true;
+        touch(key);
     }
 
     function updateMetric(index, field, checked) {
@@ -66,9 +83,48 @@ Item {
                 enabled: entry.active
             });
         }
-        return Object.assign({}, draft, {
-            blacklist: entries
-        });
+        const patching = capabilities.indexOf("patch") >= 0;
+        const out = {};
+        for (const key of Object.keys(draft)) {
+            if (key !== "blacklist" && key !== "capabilities" && (!patching || touched[key]))
+                out[key] = draft[key];
+        }
+        if (!patching || touched.blacklist)
+            out.blacklist = entries;
+        return out;
+    }
+
+    function refreshStatus() {
+        if (closing || diagnosticsBusy)
+            return;
+        diagnosticsBusy = true;
+        statusRequest.command = ["/usr/bin/env", executable, "--control", "status"];
+        statusRequest.running = true;
+    }
+
+    function finishStatus(code, status) {
+        diagnosticsBusy = false;
+        if (closing)
+            return;
+        const note = (text, level) => ({
+                rows: [
+                    {
+                        label: "狀態",
+                        text: text,
+                        level: level
+                    }
+                ]
+            });
+        if (code !== 0 || status !== 0) {
+            diagnostics = note("無法取得診斷資料：" + (statusError.text.trim() || "請確認已安裝較新的 Vitals Monitor。"), "warn");
+            return;
+        }
+        try {
+            const data = JSON.parse(statusOutput.text);
+            diagnostics = data.service === "stopped" ? note("Vitals Monitor 服務尚未啟動。按「預覽」或「套用」後會啟動並開始診斷。", "info") : data;
+        } catch (error) {
+            diagnostics = note("診斷資料格式不相容，請更新 Vitals Monitor 執行檔。", "warn");
+        }
     }
 
     function newToken() {
@@ -127,6 +183,9 @@ Item {
                         name: entry.name,
                         active: entry.enabled
                     });
+                capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
+                delete data.capabilities;
+                touched = {};
                 draft = data;
             } catch (error) {
                 failed = true;
@@ -137,8 +196,10 @@ Item {
             // Apply ends any preview in the service; a stop ended the one this token owned.
             if (op === "apply" || (op === "stop-preview" && token === previewToken))
                 previewToken = "";
-            if (op === "apply")
+            if (op === "apply") {
                 dirty = false;
+                touched = {};
+            }
             message = op === "apply" ? "設定已套用。" : op === "preview" ? "預覽中，尚未儲存。" : "預覽已關閉。";
         }
         operation = "";
@@ -180,5 +241,17 @@ Item {
             id: requestError
         }
         onExited: (code, status) => session.finish(code, status)
+    }
+
+    // Only a visible diagnostics view starts this (see SourcesPage); nothing runs it otherwise.
+    Process {
+        id: statusRequest
+        stdout: StdioCollector {
+            id: statusOutput
+        }
+        stderr: StdioCollector {
+            id: statusError
+        }
+        onExited: (code, status) => session.finishStatus(code, status)
     }
 }

@@ -5,6 +5,7 @@ mod gnumon;
 mod hover;
 mod overlay;
 mod settings;
+mod status;
 mod system;
 
 use gtk::{Application, prelude::*};

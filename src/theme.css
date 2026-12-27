@@ -28,6 +28,9 @@ headerbar.window-bar windowcontrols button:hover { background-color: #e7e5e0; }
 .settings .tile-row.drop-after { box-shadow: inset 0 -2px #373630; }
 .settings .tile-name, .settings .field-title { font-weight: bold; }
 .settings .tile-description { font-size: 11px; }
+.settings .diag-label { font-weight: bold; min-width: 96px; }
+.settings .diag-ok { color: #1f6b46; }
+.settings .diag-warn { color: #8a5a00; }
 .settings .settings-group, .settings .master { padding: 11px 13px; }
 .settings .grip, .settings .quiet, .settings entry, .settings spinbutton, .settings dropdown button {
   background-image: none;

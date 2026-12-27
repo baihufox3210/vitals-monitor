@@ -5,7 +5,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::Path,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 const TAIL: u64 = 16 * 1024;
@@ -64,6 +64,26 @@ pub struct FrameTail {
     out_res: Option<(u32, u32)>,
     bytes: Vec<u8>,
     scratch: Vec<f64>,
+    health: TailHealth,
+}
+
+/// Why the last sample produced nothing. Kept for the diagnostics view; it costs one assignment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fault {
+    #[default]
+    NoData,
+    Missing,
+    Unreadable,
+    /// Not written for this long.
+    Stale(Duration),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TailHealth {
+    pub fault: Fault,
+    pub last_ok: Option<Instant>,
+    /// Whether the last sample returned frame data.
+    pub ok: bool,
 }
 
 fn parse_res(token: &str) -> Option<(u32, u32)> {
@@ -160,17 +180,46 @@ fn parse_second(line: &str) -> Option<SecondSummary> {
 }
 
 impl FrameTail {
+    pub fn health(&self) -> TailHealth {
+        self.health
+    }
+
     pub fn sample(&mut self, path: &Path) -> Option<Frames> {
-        let meta = fs::metadata(path).ok()?;
+        self.health.fault = Fault::NoData;
+        let frames = self.read(path);
+        self.health.ok = frames.is_some();
+        if frames.is_some() {
+            self.health.last_ok = Some(Instant::now());
+        }
+        frames
+    }
+
+    fn fail<T>(&mut self, fault: Fault) -> Option<T> {
+        self.health.fault = fault;
+        None
+    }
+
+    fn read(&mut self, path: &Path) -> Option<Frames> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return self.fail(Fault::Missing);
+            }
+            Err(_) => return self.fail(Fault::Unreadable),
+        };
         let id = (meta.dev(), meta.ino());
         if self.file.is_none()
             || self.id != id
             || meta.len() < self.offset
             || meta.len().saturating_sub(self.offset) > MAX_READ
         {
-            let mut file = File::open(path).ok()?;
+            let Ok(mut file) = File::open(path) else {
+                return self.fail(Fault::Unreadable);
+            };
             self.offset = meta.len().saturating_sub(TAIL);
-            file.seek(SeekFrom::Start(self.offset)).ok()?;
+            if file.seek(SeekFrom::Start(self.offset)).is_err() {
+                return self.fail(Fault::Unreadable);
+            }
             self.discard = self.offset > 0;
             self.samples.clear();
             self.saw_frame_row = false;
@@ -181,24 +230,26 @@ impl FrameTail {
             self.id = id;
             self.file = Some(file);
         }
-        if SystemTime::now()
-            .duration_since(meta.modified().ok()?)
-            .unwrap_or_default()
-            > Duration::from_secs(3)
-        {
+        let Ok(modified) = meta.modified() else {
+            return self.fail(Fault::Unreadable);
+        };
+        let idle = SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default();
+        if idle > Duration::from_secs(3) {
             self.samples.clear();
             self.saw_frame_row = false;
             self.summary = None;
-            return None;
+            return self.fail(Fault::Stale(idle));
         }
         self.bytes.clear();
         self.bytes.append(&mut self.partial);
-        let count = self
-            .file
-            .as_mut()?
-            .take(MAX_READ)
-            .read_to_end(&mut self.bytes)
-            .ok()?;
+        let Some(file) = self.file.as_mut() else {
+            return self.fail(Fault::Unreadable);
+        };
+        let Ok(count) = file.take(MAX_READ).read_to_end(&mut self.bytes) else {
+            return self.fail(Fault::Unreadable);
+        };
         self.offset += count as u64;
         let mut batch_peak: Option<f64> = None;
         let mut summary_peak: Option<f64> = None;
@@ -646,6 +697,15 @@ impl GameProbe {
             .max_by_key(Candidate::rank)
     }
 
+    /// The executable name of `pid`, for display. One small read; only diagnostics ask for it.
+    pub fn name(&mut self, pid: u32) -> Option<String> {
+        if !self.read(pid, "cmdline", CMDLINE_LIMIT) {
+            return None;
+        }
+        let name = String::from_utf8_lossy(basename(argv0(&self.buf))).into_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
     pub fn find(&mut self, target: &str) -> Option<u32> {
         let target_bytes = target.as_bytes();
         if let Some(pid) = self.pid
@@ -926,6 +986,50 @@ mod tests {
         fs::write(&replacement, "1 8 8 - - 1\n").unwrap();
         fs::rename(replacement, &path).unwrap();
         assert_eq!(tail.sample(&path).unwrap().generated, Some(250.));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tail_reports_why_it_has_no_frames() {
+        use super::Fault;
+        let dir = std::env::temp_dir().join(format!("vitals-monitor-fault-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("timing");
+        let mut tail = FrameTail::default();
+
+        assert!(tail.sample(&path).is_none());
+        assert_eq!(tail.health().fault, Fault::Missing);
+        assert!(!tail.health().ok && tail.health().last_ok.is_none());
+
+        // A directory where the file should be: present, but not something to read frames from.
+        fs::create_dir(&path).unwrap();
+        assert!(tail.sample(&path).is_none());
+        assert_eq!(tail.health().fault, Fault::Unreadable);
+        fs::remove_dir(&path).unwrap();
+
+        fs::write(&path, "nothing parseable here\n").unwrap();
+        assert!(tail.sample(&path).is_none());
+        assert_eq!(tail.health().fault, Fault::NoData);
+
+        // A new file, as a game restarting its log would create.
+        let fresh = dir.join("fresh");
+        fs::write(&fresh, "1 16 16 - - 3\n2 32 16 - - 3\n").unwrap();
+        fs::rename(&fresh, &path).unwrap();
+        assert!(tail.sample(&path).is_some());
+        assert!(tail.health().ok && tail.health().last_ok.is_some());
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(tail.sample(&path).is_none());
+        assert!(matches!(tail.health().fault, Fault::Stale(d) if d.as_secs() >= 29));
+        assert!(!tail.health().ok, "the last success is kept only as a time");
+        assert!(tail.health().last_ok.is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

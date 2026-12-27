@@ -1,4 +1,7 @@
-use crate::{config::Config, overlay::Overlay};
+use crate::{
+    config::{Config, Patch},
+    overlay::Overlay,
+};
 use gtk::{
     Application, CssParserError, CssProvider, gdk, gio,
     glib::{self, translate::ToGlibPtr},
@@ -127,37 +130,64 @@ impl Session {
         }
         gtk::style_context_add_provider_for_display(&self.display, &provider, 800);
     }
-    /// Arguments after the operation: `apply JSON`, `preview JSON [TOKEN]`, `stop-preview [TOKEN]`.
-    fn update(&mut self, operation: &str, args: &[Option<&str>]) -> Result<(), String> {
+    /// Arguments after the operation: `apply JSON`, `preview JSON [TOKEN]`, `stop-preview [TOKEN]`,
+    /// `status`. The JSON is a patch: the keys it lists change, everything else stays as it is on
+    /// disk. A complete settings object (the original format) is a patch of every key. Returns
+    /// text for the caller's stdout.
+    fn update(&mut self, operation: &str, args: &[Option<&str>]) -> Result<Option<String>, String> {
         let arg = |i: usize| args.get(i).copied().flatten();
         match operation {
+            "status" => {
+                let report = self.hud.borrow_mut().status().report();
+                return serde_json::to_string(&report)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
             "apply" | "preview" => {
                 let preview = operation == "preview";
                 let owner = if preview { token(arg(1))? } else { None };
                 if preview {
                     self.previews.admit(owner)?;
                 }
-                let config = Config::parse(arg(0).ok_or("缺少設定資料")?.as_bytes())
-                    .map_err(|e| e.to_string())?;
-                if config.target.trim().is_empty() {
+                let patch = patch(arg(0).ok_or("缺少設定資料")?)?;
+                // Validate against the file as it is now, so nothing is saved if it cannot apply.
+                let merged = Config::preview(&patch).map_err(|e| e.to_string())?;
+                if merged.target.trim().is_empty() {
                     return Err("請輸入遊戲執行檔名稱".into());
                 }
-                let css = provider(&config.css)?;
-                if preview {
-                    self.previews.begin(owner);
+                // A stylesheet that was not edited and does not parse (hand-edited file) must not
+                // block other changes; it behaves like an empty one, as at startup.
+                let css = if patch.contains_key("css") {
+                    provider(&merged.css)?
                 } else {
-                    config.save().map_err(|e| format!("無法儲存設定：{e}"))?;
-                    self.applied = config.clone();
+                    provider(&merged.css).or_else(|_| provider(""))?
+                };
+                let config = if preview {
+                    self.previews.begin(owner);
+                    merged
+                } else {
+                    let saved = Config::update(&patch).map_err(|e| format!("無法儲存設定：{e}"))?;
+                    self.applied = saved.clone();
                     self.previews.applied();
-                }
-                self.set_style(css, &config.css);
+                    saved
+                };
+                let text = if provider(&config.css).is_ok() {
+                    config.css.clone()
+                } else {
+                    String::new()
+                };
+                self.set_style(css, &text);
                 Overlay::set_preview(&self.hud, preview, config);
             }
             "stop-preview" => {
                 // Dash sends this on every unload and visibility change, also after a preview
                 // ended or another session took it over; only the owner's stop restores.
                 if !self.previews.stop(token(arg(0))?) {
-                    return Ok(());
+                    return Ok(None);
+                }
+                // Another editor may have saved while the preview was up; restore what is on disk.
+                if let Ok(current) = Config::load() {
+                    self.applied = current;
                 }
                 let (css, text) = match provider(&self.applied.css) {
                     Ok(css) => (css, self.applied.css.clone()),
@@ -168,7 +198,16 @@ impl Session {
             }
             _ => return Err("未知的 Vitals Monitor 操作".into()),
         }
-        Ok(())
+        Ok(None)
+    }
+}
+
+/// The settings object of an `apply` or `preview` request.
+fn patch(text: &str) -> Result<Patch, String> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(map)) => Ok(map),
+        Ok(_) => Err("設定資料必須是 JSON 物件".into()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -199,8 +238,17 @@ fn provider(text: &str) -> Result<CssProvider, String> {
     stylesheet(text).map_err(|e| format!("CSS 語法有誤：{e}"))
 }
 
+/// What a client may rely on. Clients that see no list assume the original protocol, in which every
+/// request carries the complete settings.
+const CAPABILITIES: &[&str] = &["patch", "status"];
+
 pub fn read_config() -> i32 {
-    match Config::load().and_then(|config| serde_json::to_string(&config).map_err(Into::into)) {
+    let document = Config::load().and_then(|config| {
+        let mut value = serde_json::to_value(config)?;
+        value["capabilities"] = CAPABILITIES.into();
+        serde_json::to_string(&value).map_err(Into::into)
+    });
+    match document {
         Ok(json) => {
             println!("{json}");
             0
@@ -212,14 +260,20 @@ pub fn read_config() -> i32 {
     }
 }
 
-/// Only a tokenless legacy stop may skip a service that is not running. A tagged stop (valid or
-/// not) can outrun the startup its preview triggered, so it must start the service like a preview
-/// does: the Type=dbus unit makes `start` wait until the owner appears, and the late preview is
-/// then cancelled instead of showing. An invalid tag is rejected by the service, not treated as legacy.
+/// Only a tokenless legacy stop, or a status request, may skip a service that is not running.
+/// A tagged stop (valid or not) can outrun the startup its preview triggered, so it must start the
+/// service like a preview does: the Type=dbus unit makes `start` wait until the owner appears, and
+/// the late preview is then cancelled instead of showing. An invalid tag is rejected by the
+/// service, not treated as legacy. A status request must not start the HUD just to describe it.
 fn active_only(args: &[String]) -> bool {
-    args.get(2).is_some_and(|op| op == "stop-preview")
-        && matches!(token(args.get(3).map(String::as_str)), Ok(None))
+    let op = args.get(2).map(String::as_str);
+    op == Some("status")
+        || (op == Some("stop-preview")
+            && matches!(token(args.get(3).map(String::as_str)), Ok(None)))
 }
+
+/// What `--control status` prints when the service is not running.
+const STOPPED: &str = r#"{"version":1,"service":"stopped","rows":[]}"#;
 
 pub fn control(args: &[String]) -> i32 {
     let active_only = active_only(args);
@@ -231,7 +285,12 @@ pub fn control(args: &[String]) -> i32 {
     ]);
     match command.output() {
         Ok(output) if output.status.success() => run(args),
-        _ if active_only => 0,
+        _ if active_only => {
+            if args.get(2).is_some_and(|op| op == "status") {
+                println!("{STOPPED}");
+            }
+            0
+        }
         Ok(output) => {
             eprintln!("{}", String::from_utf8_lossy(&output.stderr).trim());
             1
@@ -261,13 +320,25 @@ pub fn run(args: &[String]) -> i32 {
                 *state = Some(Session::new(app)?);
             }
             if argument(1) == Some("control") {
-                state
+                return state
                     .as_mut()
                     .expect("initialized session")
-                    .update(argument(2).ok_or("缺少操作")?, &[argument(3), argument(4)])?;
+                    .update(argument(2).ok_or("缺少操作")?, &[argument(3), argument(4)]);
             }
-            Ok::<_, String>(())
+            Ok::<_, String>(None)
         })();
+        if let Ok(Some(text)) = &result
+            && let Ok(message) = CString::new(text.as_str())
+        {
+            // Goes to the caller's stdout. A constant format keeps the text inert.
+            unsafe {
+                gio::ffi::g_application_command_line_print(
+                    line.to_glib_none().0,
+                    c"%s\n".as_ptr(),
+                    message.as_ptr(),
+                );
+            }
+        }
         if let Err(error) = result {
             if let Ok(message) = CString::new(error) {
                 // GLib forwards stderr to the D-Bus caller. A constant format keeps CSS text inert.
@@ -366,6 +437,11 @@ mod tests {
         assert!(!super::active_only(&with(&["stop-preview", "tag"])));
         assert!(!super::active_only(&with(&["stop-preview", "a\nb"])));
         assert!(!super::active_only(&with(&["preview", "{}"])));
+        assert!(
+            super::active_only(&with(&["status"])),
+            "a status request must not start the HUD"
+        );
+        assert!(!super::active_only(&with(&["apply", "{}"])));
     }
 
     #[test]

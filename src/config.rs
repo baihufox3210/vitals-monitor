@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, env, fs, io, path::PathBuf};
+use serde_json::{Map, Value};
+use std::{
+    collections::HashMap,
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -272,25 +279,197 @@ fn legacy_config_path() -> PathBuf {
         .join("framehud/settings.json")
 }
 
+fn read_document(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn known_keys() -> Vec<String> {
+    match serde_json::to_value(Config::base()) {
+        Ok(Value::Object(map)) => map.into_iter().map(|(key, _)| key).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Merges `patch` into the document `disk` (or a fresh default one). Returns the document to
+/// write and the settings it means. Only patched keys change; those are stored normalized, and a
+/// tile or field keeps any extra keys it already had.
+fn apply(disk: Option<&[u8]>, patch: &Patch) -> io::Result<(Map<String, Value>, Config)> {
+    let mut doc = match disk {
+        Some(raw) => match serde_json::from_slice::<Value>(raw)? {
+            Value::Object(map) => map,
+            _ => return Err(invalid("settings file is not a JSON object")),
+        },
+        None => match serde_json::to_value(Config::default())? {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        },
+    };
+    let old_tiles = doc.get("tiles").cloned();
+    let known = known_keys();
+    let touched: Vec<&String> = patch.keys().filter(|key| known.contains(key)).collect();
+    for key in &touched {
+        doc.insert((*key).clone(), patch[*key].clone());
+    }
+    let config = Config::parse(&serde_json::to_vec(&doc)?)?;
+    if let Value::Object(normal) = serde_json::to_value(&config)? {
+        for key in touched {
+            let Some(value) = normal.get(key) else {
+                continue;
+            };
+            let value = if key == "tiles" {
+                merge_tiles(old_tiles.as_ref(), value)
+            } else {
+                value.clone()
+            };
+            doc.insert(key.clone(), value);
+        }
+    }
+    Ok((doc, config))
+}
+
+/// Overlays `update` on `base`, keeping keys that only `base` has.
+fn overlay(base: Option<&Value>, update: &Value) -> Map<String, Value> {
+    let mut object = base.and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(update) = update.as_object() {
+        object.extend(update.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    object
+}
+
+fn merge_tiles(old: Option<&Value>, new: &Value) -> Value {
+    let Some(new) = new.as_array() else {
+        return new.clone();
+    };
+    let old: &[Value] = old.and_then(Value::as_array).map_or(&[], Vec::as_slice);
+    Value::Array(
+        new.iter()
+            .map(|tile| {
+                let raw = old.iter().find(|t| t.get("metric") == tile.get("metric"));
+                let mut merged = overlay(raw, tile);
+                let raw_fields: &[Value] = raw
+                    .and_then(|t| t.get("fields"))
+                    .and_then(Value::as_array)
+                    .map_or(&[], Vec::as_slice);
+                if let Some(fields) = tile.get("fields").and_then(Value::as_array) {
+                    let fields = fields
+                        .iter()
+                        .map(|field| {
+                            let base = raw_fields.iter().find(|f| f.get("id") == field.get("id"));
+                            Value::Object(overlay(base, field))
+                        })
+                        .collect();
+                    merged.insert("fields".into(), Value::Array(fields));
+                }
+                Value::Object(merged)
+            })
+            .collect(),
+    )
+}
+
+/// Writes to a sibling file, flushes it, then renames it over the target, so a reader or a crash
+/// sees the old file or the whole new one.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+        return result;
+    }
+    // Best effort: the rename is already visible; this only makes it survive a power cut.
+    if let Some(dir) = path.parent() {
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+fn lock_settings(path: &Path) -> io::Result<File> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| invalid("configuration parent"))?;
+    fs::create_dir_all(dir)?;
+    // The lock file stays; it is the rendezvous point between editors. Dropping the handle unlocks.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_file_name("settings.json.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn update_at(path: &Path, patch: &Patch, migrate: bool) -> io::Result<Config> {
+    let _lock = lock_settings(path)?;
+    let raw = match read_document(path)? {
+        None if migrate => read_document(&legacy_config_path())?,
+        raw => raw,
+    };
+    let (doc, config) = apply(raw.as_deref(), patch)?;
+    write_atomic(path, &serde_json::to_vec_pretty(&doc)?)?;
+    Ok(config)
+}
+
+/// A set of top-level settings to change. Absent keys stay exactly as they are on disk, so a full
+/// snapshot (the original `--control` format) is simply a patch that touches everything.
+pub type Patch = Map<String, Value>;
+
 impl Config {
     pub fn load() -> io::Result<Self> {
         let path = config_path();
-        if !path.exists() {
-            let legacy = legacy_config_path();
-            if legacy.exists() {
-                if let Some(dir) = path.parent() {
-                    fs::create_dir_all(dir)?;
-                }
-                // Keep the old file in place so downgrading still finds the settings.
-                fs::copy(&legacy, &path)?;
-            }
+        if let Some(raw) = read_document(&path)? {
+            return Self::parse(&raw);
         }
-        let raw = match fs::read(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
+        let Some(legacy) = read_document(&legacy_config_path())? else {
+            return Ok(Self::default());
         };
-        Self::parse(&raw)
+        // A concurrent editor may have saved in the meantime. Migrate only if still absent.
+        let _lock = lock_settings(&path)?;
+        if let Some(raw) = read_document(&path)? {
+            return Self::parse(&raw);
+        }
+        let config = Self::parse(&legacy)?;
+        write_atomic(&path, &legacy)?;
+        Ok(config)
+    }
+
+    /// The settings that differ in `next`, as a patch.
+    pub fn changes(&self, next: &Self) -> Patch {
+        let (Ok(Value::Object(old)), Ok(Value::Object(new))) =
+            (serde_json::to_value(self), serde_json::to_value(next))
+        else {
+            return Patch::new();
+        };
+        new.into_iter()
+            .filter(|(key, value)| old.get(key) != Some(value))
+            .collect()
+    }
+
+    /// The settings as they would be with `patch` applied to the file right now. Nothing is written.
+    pub fn preview(patch: &Patch) -> io::Result<Self> {
+        let raw = match read_document(&config_path())? {
+            Some(raw) => Some(raw),
+            None => read_document(&legacy_config_path())?,
+        };
+        apply(raw.as_deref(), patch).map(|(_, config)| config)
+    }
+
+    /// Applies `patch` to the file as it is now and saves the result. Read, merge and write happen
+    /// under one lock, so editors running at the same time never overwrite each other's fields;
+    /// settings outside the patch, including ones this version does not know, are left alone.
+    pub fn update(patch: &Patch) -> io::Result<Self> {
+        update_at(&config_path(), patch, true)
     }
 
     pub fn parse(raw: &[u8]) -> io::Result<Self> {
@@ -329,17 +508,7 @@ impl Config {
         Ok(config)
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let path = config_path();
-        fs::create_dir_all(path.parent().expect("configuration parent"))?;
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(self)?;
-        fs::write(&temp, bytes)?;
-        fs::rename(&temp, &path).inspect_err(|_| {
-            let _ = fs::remove_file(&temp);
-        })
-    }
-
+    /// The GPU to monitor, or `None` for automatic.
     pub fn wants(&self, metric: Metric) -> bool {
         self.tiles
             .iter()
@@ -388,6 +557,219 @@ pub(super) mod tests {
         assert_eq!(explicit.timing_path, "");
 
         assert!(Config::parse(br#"{"width":1,"width":2}"#).is_err());
+    }
+
+    use super::{Patch, apply, update_at};
+    use serde_json::{Value, json};
+    use std::{fs, path::PathBuf};
+
+    /// A private directory with a settings file; nothing touches the real configuration.
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str, document: Option<&str>) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vitals-monitor-config-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let fixture = Self(dir.join("settings.json"));
+            if let Some(document) = document {
+                fs::write(&fixture.0, document).unwrap();
+            }
+            fixture
+        }
+
+        fn update(&self, patch: Value) -> std::io::Result<Config> {
+            let Value::Object(patch) = patch else {
+                panic!("patch must be an object");
+            };
+            update_at(&self.0, &patch, false)
+        }
+
+        fn disk(&self) -> Value {
+            serde_json::from_slice(&fs::read(&self.0).unwrap()).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    const RICH: &str = r#"{
+        "timing_path": "/t", "width": 300, "css": ".hud { color: red; }",
+        "auto_detect": true,
+        "blacklist": [{"name": "launcher.exe", "enabled": true}],
+        "profiles": {"Game.exe": {"columns": 2}},
+        "recording": {"enabled": true},
+        "tiles": [{"metric": "gpu", "enabled": true, "pin": 3,
+                   "fields": [{"id": "util", "enabled": true, "label": "x"}]}]
+    }"#;
+
+    #[test]
+    fn editor_patch_keeps_fields_it_does_not_edit() {
+        let fx = Fixture::new("keeps", Some(RICH));
+        // What the GTK editor sends: only the settings it changed.
+        let before = Config::parse(RICH.as_bytes()).unwrap();
+        let mut draft = before.clone();
+        draft.width = 500;
+        draft.auto_detect = false;
+        draft.blacklist.clear();
+        let mut patch = before.changes(&draft);
+        // GTK never edits these two, so it never lists them.
+        patch.remove("auto_detect");
+        patch.remove("blacklist");
+        assert_eq!(patch.keys().collect::<Vec<_>>(), ["width"]);
+        fx.update(Value::Object(patch)).unwrap();
+        let disk = fx.disk();
+        assert_eq!(disk["width"], 500);
+        assert_eq!(disk["auto_detect"], true);
+        assert_eq!(disk["blacklist"][0]["name"], "launcher.exe");
+        assert_eq!(disk["profiles"]["Game.exe"]["columns"], 2);
+        assert_eq!(disk["recording"]["enabled"], true);
+        assert_eq!(disk["css"], ".hud { color: red; }");
+    }
+
+    #[test]
+    fn touched_tiles_keep_unknown_tile_and_field_keys() {
+        let fx = Fixture::new("tiles", Some(RICH));
+        let mut tiles = Config::parse(RICH.as_bytes()).unwrap().tiles;
+        tiles[0].fields[0].enabled = false;
+        fx.update(json!({ "tiles": tiles })).unwrap();
+        let gpu = &fx.disk()["tiles"][0];
+        assert_eq!(gpu["pin"], 3);
+        assert_eq!(gpu["fields"][0]["label"], "x");
+        assert_eq!(gpu["fields"][0]["enabled"], false);
+    }
+
+    #[test]
+    fn a_stale_editor_does_not_overwrite_what_another_changed() {
+        let fx = Fixture::new("stale", Some(RICH));
+        // GTK opened here; DMS then changes the stylesheet and the blacklist...
+        let opened = Config::parse(RICH.as_bytes()).unwrap();
+        fx.update(json!({
+            "css": ".hud { color: blue; }",
+            "blacklist": [{"name": "other.exe", "enabled": false}]
+        }))
+        .unwrap();
+        // ...and GTK, whose copy of both is now stale, saves its own change.
+        let mut draft = opened.clone();
+        draft.columns = 2;
+        let saved = fx.update(json!(opened.changes(&draft))).unwrap();
+        let disk = fx.disk();
+        assert_eq!(disk["columns"], 2);
+        assert_eq!(disk["css"], ".hud { color: blue; }");
+        assert_eq!(disk["blacklist"][0]["name"], "other.exe");
+        assert_eq!(
+            saved.css, ".hud { color: blue; }",
+            "result reflects the disk"
+        );
+        assert!(!saved.blacklist[0].enabled);
+    }
+
+    #[test]
+    fn full_snapshot_from_an_old_client_still_applies() {
+        let fx = Fixture::new("legacy", Some(RICH));
+        let mut snapshot = Config::parse(RICH.as_bytes()).unwrap();
+        snapshot.target = "Old.exe".into();
+        snapshot.auto_detect = false;
+        snapshot.blacklist.clear();
+        fx.update(serde_json::to_value(&snapshot).unwrap()).unwrap();
+        let disk = fx.disk();
+        assert_eq!(disk["target"], "Old.exe");
+        assert_eq!(disk["auto_detect"], false, "a client that sends it owns it");
+        assert_eq!(disk["blacklist"], json!([]));
+        assert_eq!(disk["profiles"]["Game.exe"]["columns"], 2, "unknown stays");
+    }
+
+    #[test]
+    fn preview_merges_without_writing() {
+        let fx = Fixture::new("preview", Some(RICH));
+        let Value::Object(patch) = json!({"width": 640}) else {
+            unreachable!()
+        };
+        let before = fs::read(&fx.0).unwrap();
+        let (_, config) = apply(Some(&before), &patch).unwrap();
+        assert_eq!(config.width, 640);
+        assert!(config.auto_detect && config.blacklist.len() == 1);
+        assert_eq!(fs::read(&fx.0).unwrap(), before);
+    }
+
+    #[test]
+    fn unreadable_or_invalid_input_never_clobbers_the_file() {
+        let fx = Fixture::new("corrupt", Some("{ not json"));
+        assert!(fx.update(json!({"width": 400})).is_err());
+        assert_eq!(fs::read_to_string(&fx.0).unwrap(), "{ not json");
+
+        let fx = Fixture::new("badtype", Some(RICH));
+        let before = fs::read(&fx.0).unwrap();
+        assert!(fx.update(json!({"width": "wide"})).is_err());
+        assert_eq!(fs::read(&fx.0).unwrap(), before);
+        let leftovers = fs::read_dir(fx.0.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn unknown_patch_keys_are_ignored_and_a_missing_file_is_created_whole() {
+        let fx = Fixture::new("fresh", None);
+        let saved = fx.update(json!({"width": 321, "bogus": 1})).unwrap();
+        assert_eq!(saved.width, 321);
+        let disk = fx.disk();
+        assert!(disk.get("bogus").is_none());
+        assert_eq!(disk["width"], 321);
+        assert_eq!(disk["tiles"].as_array().unwrap().len(), Metric::ALL.len());
+        assert!(disk.get("blacklist").is_some());
+    }
+
+    #[test]
+    fn simultaneous_editors_all_land() {
+        let fx = Fixture::new("race", Some(RICH));
+        let path = std::sync::Arc::new(fx.0.clone());
+        let workers: Vec<_> = (0..8)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for round in 0..20 {
+                        let key = ["x", "y", "width", "columns"][n % 4];
+                        let mut patch = Patch::new();
+                        // Each key has two writers; the last value either writes is its own.
+                        patch.insert(key.into(), json!(200 + n + round % 2));
+                        patch.insert("css".into(), json!(format!("/* {n} {round} */")));
+                        update_at(&path, &patch, false).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let disk = fx.disk();
+        // The file always parses and the fields nobody patched are intact.
+        assert_eq!(disk["auto_detect"], true);
+        assert_eq!(disk["blacklist"][0]["name"], "launcher.exe");
+        assert_eq!(disk["profiles"]["Game.exe"]["columns"], 2);
+        for key in ["x", "y", "width"] {
+            assert!(disk[key].as_i64().unwrap() >= 200, "{key}");
+        }
+    }
+
+    #[test]
+    fn changes_lists_only_differences() {
+        let a = Config::parse(b"{\"timing_path\":\"\"}").unwrap();
+        let mut b = a.clone();
+        assert!(a.changes(&b).is_empty());
+        b.css = "x".into();
+        b.tiles[2].enabled = false;
+        let mut keys: Vec<_> = a.changes(&b).keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["css", "tiles"]);
     }
 
     #[test]

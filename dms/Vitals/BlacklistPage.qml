@@ -31,7 +31,7 @@ ColumnLayout {
                     Accessible.name: "執行檔名稱"
                     onTextEdited: {
                         page.session.blacklist.setProperty(entryRow.index, "name", text);
-                        page.session.dirty = true;
+                        page.session.touch("blacklist");
                     }
                 }
                 HudControls.Switch {
@@ -39,14 +39,14 @@ ColumnLayout {
                     Accessible.name: "排除此程序"
                     onToggled: {
                         page.session.blacklist.setProperty(entryRow.index, "active", checked);
-                        page.session.dirty = true;
+                        page.session.touch("blacklist");
                     }
                 }
                 HudControls.Action {
                     text: "移除"
                     onClicked: {
                         page.session.blacklist.remove(entryRow.index);
-                        page.session.dirty = true;
+                        page.session.touch("blacklist");
                     }
                 }
             }
@@ -64,7 +64,7 @@ ColumnLayout {
                 name: "",
                 active: true
             });
-            page.session.dirty = true;
+            page.session.touch("blacklist");
             entries.itemAt(page.session.blacklist.count - 1)?.field.forceActiveFocus();
             Qt.callLater(() => {
                 page.viewport.contentY = Math.max(0, page.viewport.contentHeight - page.viewport.height);

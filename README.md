@@ -24,7 +24,7 @@
 - Configure metrics, placement, sources and CSS in the DMS dashboard or GTK settings window.
 - Preview changes before applying them; reorder metrics by dragging their handles.
 
-Frame metrics depend on available NGX logs or GNUMON capture data. NVIDIA metrics require NVML.
+Frame metrics depend on available NGX logs or GNUMON capture data. The Sources page shows the tracked process, frame data provenance and the age of the last usable sample. NVIDIA metrics require NVML.
 
 ## Requirements
 
