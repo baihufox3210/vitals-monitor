@@ -1,22 +1,25 @@
 //! Hover-to-hide for the HUD layer surface.
 //!
 //! Wayland gives a client no global pointer position, only `enter`/`leave` for its own input
-//! region. The HUD therefore uses its body as the only input region and treats a surface `enter`
-//! as the single trustworthy signal ("the pointer is over the body now"); `leave` and crossing
-//! coordinates are ignored because they are also produced by our own input-region changes.
+//! region. The HUD therefore uses its body as the only input region and treats a surface `enter`,
+//! or motion after one, as "the pointer is over the body now". A `leave` alone proves nothing, as
+//! our own input-region changes also produce it, so it never shows the body by itself.
+//!
+//! Compositors differ in when they re-pick pointer focus. Some do it as soon as the region changes;
+//! others only on motion, so a region that closes and reopens around a resting pointer yields no
+//! `leave` and no new `enter`, just motion later. Hence motion counts like an `enter`, and focus
+//! that was never taken away counts as an answered probe.
 //!
 //! Once hidden, the body is transparent and click-through, so the pointer leaving it cannot be
 //! observed. Recovery is bounded by probing: after a short delay the transparent body accepts
-//! input again. If the compositor reports an `enter` within the probe window, the pointer is still
-//! there and the body goes back to click-through with a longer delay. Otherwise the body is shown.
+//! input again. If the pointer has focus by the end of the probe window, it is still there and the body goes back to click-through with a longer delay. Otherwise the body is shown.
 //!
 //! Probing trade-offs, all bounded by [`PROBE_DELAYS`] and [`PROBE_WINDOW`]:
 //! - While the pointer rests over the hidden body, each probe briefly moves pointer focus from the
 //!   window below to the HUD and back (one leave/enter pair for the game, at most every 2 s).
 //! - A click in that short interval lands on the HUD instead of the window below.
-//! - Compositors that only re-pick pointer focus on motion never answer a probe for a stationary
-//!   pointer, so the HUD reappears under it until the next motion hides it again. Showing is the
-//!   safe failure direction.
+//! - If the pointer's whereabouts are unknown the body is shown, and any motion over it hides it
+//!   again. Showing is the safe failure direction.
 
 use gtk::{Widget, Window, cairo, glib, prelude::*};
 use std::{
@@ -105,6 +108,8 @@ impl Phase {
 pub struct Machine {
     enabled: bool,
     mapped: bool,
+    /// The surface has pointer focus: entered, and not left since.
+    inside: bool,
     phase: Phase,
 }
 
@@ -113,6 +118,7 @@ impl Machine {
         Self {
             enabled,
             mapped: false,
+            inside: false,
             phase: Phase::Off,
         }
     }
@@ -140,6 +146,7 @@ impl Machine {
         if std::mem::replace(&mut self.mapped, mapped) == mapped {
             return false;
         }
+        self.inside = false;
         self.settle(Phase::rest(self.active()))
     }
 
@@ -149,11 +156,28 @@ impl Machine {
     }
 
     pub fn enter(&mut self) -> bool {
+        self.inside = self.mapped;
         self.active() && self.settle(self.phase.entered())
     }
 
+    /// Motion without focus is a synthetic event at an outdated position.
+    pub fn motion(&mut self) -> bool {
+        self.inside && self.enter()
+    }
+
+    /// Only remembered: showing the body is left to the probe.
+    pub fn leave(&mut self) -> bool {
+        self.inside = false;
+        false
+    }
+
     pub fn elapse(&mut self) -> bool {
-        self.active() && self.settle(self.phase.elapsed())
+        let next = match self.phase {
+            // Focus never left, so there was no `enter` to wait for.
+            Phase::Probing { .. } if self.inside => self.phase.entered(),
+            phase => phase.elapsed(),
+        };
+        self.active() && self.settle(next)
     }
 }
 
@@ -184,14 +208,26 @@ impl Hover {
             timer: RefCell::default(),
             layout: RefCell::default(),
         });
-        // The motion controller reports the pointer entering the surface; the body is the only
-        // input region, so an `enter` means the pointer is over it.
+        // The motion controller reports pointer focus on the surface; the body is the only input
+        // region, so an `enter` or motion means the pointer is over it.
         let motion = gtk::EventControllerMotion::new();
         motion.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&hover);
         motion.connect_enter(move |_, _, _| {
             if let Some(hover) = weak.upgrade() {
                 hover.update(Machine::enter);
+            }
+        });
+        let weak = Rc::downgrade(&hover);
+        motion.connect_motion(move |_, _, _| {
+            if let Some(hover) = weak.upgrade() {
+                hover.update(Machine::motion);
+            }
+        });
+        let weak = Rc::downgrade(&hover);
+        motion.connect_leave(move |_| {
+            if let Some(hover) = weak.upgrade() {
+                hover.update(Machine::leave);
             }
         });
         window.add_controller(motion);
@@ -359,6 +395,7 @@ mod tests {
         assert!(m.enter());
         assert_eq!(m.phase(), Phase::Hidden { probes: 0 });
         assert_eq!(m.phase().timer(), Some(PROBE_DELAYS[0]));
+        assert!(!m.leave(), "leaving alone does not show the body");
         assert!(m.elapse());
         assert_eq!(m.phase(), Phase::Probing { probes: 0 });
         assert_eq!(m.phase().timer(), Some(PROBE_WINDOW));
@@ -384,11 +421,48 @@ mod tests {
             "recovery latency stays bounded"
         );
         // A fresh hover after the pointer left starts from the shortest delay again.
+        m.leave();
         m.elapse();
         m.elapse();
         assert_eq!(m.phase(), Phase::Shown);
         m.enter();
         assert_eq!(m.phase(), Phase::Hidden { probes: 0 });
+    }
+
+    #[test]
+    fn focus_that_never_left_answers_probes_without_an_enter() {
+        let mut m = mapped(true);
+        m.enter();
+        for round in 0..5_u8 {
+            assert_eq!(m.phase(), Phase::Hidden { probes: round });
+            m.elapse();
+            assert!(m.elapse(), "resting pointer, no events at all");
+        }
+        m.leave();
+        m.elapse();
+        m.elapse();
+        assert_eq!(m.phase(), Phase::Shown);
+    }
+
+    #[test]
+    fn motion_hides_a_body_shown_under_the_pointer() {
+        let mut m = mapped(true);
+        assert!(!m.motion(), "no focus: outdated position");
+        m.enter();
+        // A rebuild shows the body while the pointer is still on it; no new enter follows.
+        assert!(m.reset());
+        assert_eq!(m.phase(), Phase::Shown);
+        assert!(m.motion());
+        assert_eq!(m.phase(), Phase::Hidden { probes: 0 });
+        assert!(!m.motion(), "click-through: nothing to change");
+        m.elapse();
+        assert!(m.motion(), "answers the probe early");
+        assert_eq!(m.phase(), Phase::Hidden { probes: 1 });
+        // Focus does not outlive the mapping.
+        m.set_mapped(false);
+        m.set_mapped(true);
+        assert!(!m.motion());
+        assert_eq!(m.phase(), Phase::Shown);
     }
 
     #[test]
