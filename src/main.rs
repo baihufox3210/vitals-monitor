@@ -24,6 +24,15 @@ fn graceful_shutdown(app: &Application) {
     }
 }
 
+/// Draws the HUD on the CPU unless the user chose a renderer. GTK's default would hold a GPU context
+/// and video memory next to the game, for a small surface that changes a few times per second.
+fn software_rendering() {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: called from `main` before GTK or any thread starts.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
@@ -65,7 +74,10 @@ fn main() {
             }
         },
         Some("--profiles") => std::process::exit(profiles::run(args)),
-        Some("--hud") => std::process::exit(dms::run(&["vitals-monitor".into(), "serve".into()])),
+        Some("--hud") => {
+            software_rendering();
+            std::process::exit(dms::run(&["vitals-monitor".into(), "serve".into()]))
+        }
         Some("--control") => {
             let mut command = vec!["vitals-monitor".into(), "control".into()];
             command.extend(args.map(|arg| arg.to_string_lossy().into_owned()));

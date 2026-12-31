@@ -143,6 +143,10 @@ Stopping immediately ends sampling for the session. While the CSV and JSON summa
 
 For raw frames the HUD uses nearest-rank frame-time percentiles. The stability tile converts P50, P95 and P99 frame times to FPS using 1000 divided by milliseconds. These percentiles and the frame-time peak cover the last 10 seconds, while FPS and the average follow the last second. LOW uses P99 and is unavailable for logs containing only per-second summaries. A recording estimates the percentile over all collected raw frames with a histogram, so it may differ from the HUD's rolling window. Pre-existing and preview frames are excluded when recording starts or resumes.
 
+### Rendering
+
+The HUD draws on the CPU (`GSK_RENDERER=cairo`), so it holds no GPU context or video memory of its own next to the game. The compositor still blends the HUD over the game. To use another GTK renderer, set `GSK_RENDERER` in the service environment, for example with `systemctl --user edit vitals-monitor-overlay.service`.
+
 ### GPU selection
 
 Choose a GPU in Sources. Automatic selection prefers NVIDIA, then AMD, then Intel. NVIDIA uses NVML. AMD readings come from the amdgpu driver and available hwmon sensors. Intel i915 and xe expose clocks and available hwmon readings, and the Intel utilisation number marked `proc` describes the tracked game's render activity. Available metrics depend on the driver and GPU. Run `vitals-monitor --list-gpus` to see the available device IDs.
