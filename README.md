@@ -141,7 +141,7 @@ vitals-monitor --control record-status
 
 Stopping immediately ends sampling for the session. While the CSV and JSON summary are being saved, `saving` is true and a new recording cannot start. Check `record-status` until `saving` is false, then inspect `last.status`, `last.summary_path` and any error fields. A failed service query exits nonzero. The dashboard uses the same recording data included in `--control status`.
 
-For raw frames the HUD uses nearest-rank frame-time percentiles. The stability tile converts P50, P95 and P99 frame times to FPS using 1000 divided by milliseconds. LOW uses P99 and is unavailable for logs containing only per-second summaries. A recording estimates the percentile over all collected raw frames with a histogram, so it may differ from the HUD's rolling window. Pre-existing and preview frames are excluded when recording starts or resumes.
+For raw frames the HUD uses nearest-rank frame-time percentiles. The stability tile converts P50, P95 and P99 frame times to FPS using 1000 divided by milliseconds. These percentiles and the frame-time peak cover the last 10 seconds, while FPS and the average follow the last second. LOW uses P99 and is unavailable for logs containing only per-second summaries. A recording estimates the percentile over all collected raw frames with a histogram, so it may differ from the HUD's rolling window. Pre-existing and preview frames are excluded when recording starts or resumes.
 
 ### GPU selection
 
