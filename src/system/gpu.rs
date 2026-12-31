@@ -406,6 +406,36 @@ pub struct Request {
     pub generation: u64,
     /// Utilisation is shown, so the (more expensive) fdinfo scan is worthwhile.
     pub want_util: bool,
+    /// Fields nobody shows ([`skip`]); readers leave them unset. Zero reads everything.
+    pub skip: u8,
+}
+
+/// Bits for the readings to leave out of a sample.
+pub mod skip {
+    use crate::config::{Config, Metric};
+
+    pub const UTIL: u8 = 1;
+    pub const TEMP: u8 = 2;
+    pub const CORE_CLOCK: u8 = 4;
+    pub const MEM_CLOCK: u8 = 8;
+    pub const POWER: u8 = 16;
+    pub const FAN: u8 = 32;
+    pub const VRAM: u8 = 64;
+
+    pub fn unused(config: &Config) -> u8 {
+        [
+            (UTIL, Metric::Gpu, "util"),
+            (TEMP, Metric::Gpu, "temp"),
+            (CORE_CLOCK, Metric::Gpu, "clock"),
+            (POWER, Metric::Gpu, "power"),
+            (FAN, Metric::Gpu, "fan"),
+            (VRAM, Metric::Vram, "used"),
+            (MEM_CLOCK, Metric::Vram, "clock"),
+        ]
+        .into_iter()
+        .filter(|(_, metric, field)| !config.wants_field(*metric, field))
+        .fold(0, |bits, (bit, ..)| bits | bit)
+    }
 }
 
 type ReadFn = Box<dyn FnMut(&Request) -> GpuSnapshot + Send>;
@@ -423,7 +453,8 @@ impl Amd {
         }
     }
 
-    fn read(&mut self) -> GpuSnapshot {
+    fn read(&mut self, req: &Request) -> GpuSnapshot {
+        let want = |field| req.skip & field == 0;
         if runtime_suspended(&self.dev) {
             return GpuSnapshot::default();
         }
@@ -433,10 +464,14 @@ impl Amd {
             nonzero_mhz(read_uint(hwmon?.join(name)).map(|hz| (hz + 500_000) / 1_000_000))
         };
         let dpm = |name: &str| nonzero_mhz(current_dpm_mhz(&self.dev.join(name)));
-        let vram = read_uint(self.dev.join("mem_info_vram_used"))
-            .zip(read_uint(self.dev.join("mem_info_vram_total")))
+        let vram = want(skip::VRAM)
+            .then(|| {
+                read_uint(self.dev.join("mem_info_vram_used"))
+                    .zip(read_uint(self.dev.join("mem_info_vram_total")))
+            })
+            .flatten()
             .filter(|(used, total)| *total > 0 && used <= total);
-        let fan = hwmon.and_then(|h| {
+        let fan = hwmon.filter(|_| want(skip::FAN)).and_then(|h| {
             let pwm = read_uint(h.join("pwm1"))?;
             let max = read_uint(h.join("pwm1_max"))
                 .filter(|m| *m > 0)
@@ -444,11 +479,18 @@ impl Amd {
             Some((pwm * 100 / max).min(100))
         });
         GpuSnapshot {
-            util: read_uint(self.dev.join("gpu_busy_percent")).map(|u| u.min(100)),
-            temp: hwmon.and_then(hwmon_temp),
-            sm_clock: hz_to_mhz("freq1_input").or_else(|| dpm("pp_dpm_sclk")),
-            mem_clock: hz_to_mhz("freq2_input").or_else(|| dpm("pp_dpm_mclk")),
-            power_mw: hwmon.and_then(hwmon_power_mw),
+            util: want(skip::UTIL)
+                .then(|| read_uint(self.dev.join("gpu_busy_percent")))
+                .flatten()
+                .map(|u| u.min(100)),
+            temp: hwmon.filter(|_| want(skip::TEMP)).and_then(hwmon_temp),
+            sm_clock: want(skip::CORE_CLOCK)
+                .then(|| hz_to_mhz("freq1_input").or_else(|| dpm("pp_dpm_sclk")))
+                .flatten(),
+            mem_clock: want(skip::MEM_CLOCK)
+                .then(|| hz_to_mhz("freq2_input").or_else(|| dpm("pp_dpm_mclk")))
+                .flatten(),
+            power_mw: hwmon.filter(|_| want(skip::POWER)).and_then(hwmon_power_mw),
             fan,
             vram_used: vram.map(|v| v.0),
             vram_total: vram.map(|v| v.1),
@@ -511,17 +553,18 @@ impl Intel {
     }
 
     fn read(&mut self, req: &Request) -> GpuSnapshot {
+        let want = |field| req.skip & field == 0;
         if runtime_suspended(&self.dev) {
             self.energy = None;
             self.last_request = None;
             return GpuSnapshot::default();
         }
         let now = Instant::now();
-        if self.hwmon.refresh(&self.dev, now) {
+        if self.hwmon.refresh(&self.dev, now) || !want(skip::POWER) {
             self.energy = None;
         }
         let hwmon = self.hwmon.path.as_deref();
-        let power_mw = hwmon.and_then(|h| {
+        let power_mw = hwmon.filter(|_| want(skip::POWER)).and_then(|h| {
             hwmon_power_mw(h).or_else(|| {
                 // i915/xe expose cumulative energy in microjoules.
                 let uj = read_uint(h.join("energy1_input"))?;
@@ -546,18 +589,21 @@ impl Intel {
             .map(|p| p.round() as u64);
         GpuSnapshot {
             util,
-            temp: hwmon.and_then(hwmon_temp),
-            sm_clock: self
-                .freq_paths
-                .get(now, || {
-                    self.freq_candidates
+            temp: hwmon.filter(|_| want(skip::TEMP)).and_then(hwmon_temp),
+            sm_clock: want(skip::CORE_CLOCK)
+                .then(|| {
+                    self.freq_paths
+                        .get(now, || {
+                            self.freq_candidates
+                                .iter()
+                                .filter(|p| p.exists())
+                                .cloned()
+                                .collect()
+                        })
                         .iter()
-                        .filter(|p| p.exists())
-                        .cloned()
-                        .collect()
+                        .find_map(|p| nonzero_mhz(read_uint(p)))
                 })
-                .iter()
-                .find_map(|p| nonzero_mhz(read_uint(p))),
+                .flatten(),
             mem_clock: None,
             power_mw,
             fan: None,
@@ -578,7 +624,7 @@ fn make_reader(dev: Arc<GpuDevice>, roots: Arc<Roots>) -> ReadFn {
         }
         _ => {
             let mut amd = Amd::new(&dev);
-            Box::new(move |_| amd.read())
+            Box::new(move |req| amd.read(req))
         }
     }
 }
@@ -811,6 +857,7 @@ impl GpuMonitor {
             Target::Nvml { pci, dev_dir } => {
                 self.sysfs.stop();
                 self.nvml.pci = pci;
+                self.nvml.skip = req.skip;
                 let awake = dev_dir.as_deref().is_none_or(|d| !runtime_suspended(d));
                 self.nvml.sample(awake)
             }
@@ -847,6 +894,59 @@ mod tests {
             proc: tmp.path().join("proc"),
             pci_ids: vec![tmp.path().join("missing.ids"), tmp.path().join("pci.ids")],
         }
+    }
+
+    #[test]
+    fn hidden_fields_are_not_read() {
+        use crate::config::Config;
+        let mut config = Config::parse(br#"{"timing_path":""}"#).unwrap();
+        assert_eq!(skip::unused(&config), 0, "everything is on by default");
+        for tile in &mut config.tiles {
+            tile.enabled = tile.metric == crate::config::Metric::Gpu;
+            for field in &mut tile.fields {
+                field.enabled = field.id == "temp";
+            }
+        }
+        let unused = skip::unused(&config);
+        assert_eq!(unused, 127 - skip::TEMP);
+
+        let tmp = Tmp::new();
+        for (file, value) in [
+            ("gpu_busy_percent", "50"),
+            ("mem_info_vram_used", "1"),
+            ("mem_info_vram_total", "2"),
+            ("hwmon/hwmon0/temp1_input", "61000"),
+            ("hwmon/hwmon0/power1_input", "90000000"),
+            ("hwmon/hwmon0/freq1_input", "1800000000"),
+            ("hwmon/hwmon0/freq2_input", "900000000"),
+            ("hwmon/hwmon0/pwm1", "128"),
+        ] {
+            tmp.write(file, value);
+        }
+        let mut amd = Amd {
+            dev: tmp.path().to_owned(),
+            hwmon: Hwmon::default(),
+        };
+        let count = |s: GpuSnapshot| {
+            [
+                s.util,
+                s.temp,
+                s.sm_clock,
+                s.mem_clock,
+                s.power_mw,
+                s.fan,
+                s.vram_used,
+            ]
+            .iter()
+            .flatten()
+            .count()
+        };
+        assert_eq!(count(amd.read(&Request::default())), 7);
+        let only = amd.read(&Request {
+            skip: unused,
+            ..Request::default()
+        });
+        assert_eq!((only.temp, count(only)), (Some(61), 1));
     }
 
     const PCI_IDS: &str = "# comment\n8086  Intel Corporation\n\t46a6  Alder Lake-P GT2 [Iris Xe Graphics]\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n\t744c  Navi 31 [Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M]\n\t\t1002 0e3a  subsystem\n10de  NVIDIA Corporation\n\t2684  AD102 [GeForce RTX 4090]\n";
@@ -1042,7 +1142,7 @@ mod tests {
     #[test]
     fn amd_reads_documented_sysfs_in_existing_units() {
         let (_tmp, dev) = amd_fixture();
-        let snap = Amd::new(&dev).read();
+        let snap = Amd::new(&dev).read(&Request::default());
         assert_eq!(snap.util, Some(37));
         assert!(!snap.util_process_only);
         assert_eq!(snap.temp, Some(61), "edge, not junction");
@@ -1059,7 +1159,7 @@ mod tests {
         let (tmp, dev) = amd_fixture();
         tmp.write("drm/card1/device/hwmon/hwmon4/freq1_input", "1750000000\n");
         tmp.write("drm/card1/device/hwmon/hwmon4/freq2_input", "0\n");
-        let snap = Amd::new(&dev).read();
+        let snap = Amd::new(&dev).read(&Request::default());
         assert_eq!(snap.sm_clock, Some(1750));
         assert_eq!(
             snap.mem_clock,
@@ -1077,25 +1177,25 @@ mod tests {
             "radeon",
         );
         let dev = discover(&roots(&bare), false).remove(0);
-        let snap = Amd::new(&dev).read();
+        let snap = Amd::new(&dev).read(&Request::default());
         assert_eq!(snap.util, None, "unsupported is not zero");
         assert_eq!(snap.vram_used, None);
         assert_eq!(snap.temp, None);
         assert_eq!(snap.power_mw, None);
         // Used without total is not a usable VRAM figure.
         bare.write("drm/card1/device/mem_info_vram_used", "5\n");
-        assert_eq!(Amd::new(&dev).read().vram_used, None);
+        assert_eq!(Amd::new(&dev).read(&Request::default()).vram_used, None);
     }
 
     #[test]
     fn suspended_gpus_are_not_read() {
         let (tmp, dev) = amd_fixture();
         tmp.write("drm/card1/device/power/runtime_status", "suspended\n");
-        let snap = Amd::new(&dev).read();
+        let snap = Amd::new(&dev).read(&Request::default());
         assert_eq!(snap.util, None);
         assert_eq!(snap.vram_total, None);
         tmp.write("drm/card1/device/power/runtime_status", "active\n");
-        assert_eq!(Amd::new(&dev).read().util, Some(37));
+        assert_eq!(Amd::new(&dev).read(&Request::default()).util, Some(37));
     }
 
     fn intel_fixture(driver: &str) -> (Tmp, GpuDevice) {
@@ -1127,11 +1227,11 @@ mod tests {
     fn gpu_sensors_recover_when_paths_change_without_drm_renumbering() {
         let (tmp, dev) = amd_fixture();
         let mut amd = Amd::new(&dev);
-        assert_eq!(amd.read().temp, Some(61));
+        assert_eq!(amd.read(&Request::default()).temp, Some(61));
         fs::remove_dir_all(dev.dev_dir.join("hwmon/hwmon4")).unwrap();
         tmp.write("drm/card1/device/hwmon/hwmon9/temp1_input", "72000\n");
         amd.hwmon.rescan_at = Some(Instant::now());
-        assert_eq!(amd.read().temp, Some(72));
+        assert_eq!(amd.read(&Request::default()).temp, Some(72));
 
         let (tmp, dev) = intel_fixture("i915");
         let mut intel = Intel::new(&dev, &tmp.path().join("proc"));
@@ -1258,6 +1358,7 @@ mod tests {
             pid: Some(77),
             generation: 1,
             want_util: true,
+            skip: 0,
         };
         client.sample(true, old, make);
         let never_spawn = || -> ReadFn { panic!("reader unexpectedly restarted") };

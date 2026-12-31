@@ -15,7 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_FD_ENTRIES: usize = 1024;
+// Wine's esync gives a game thousands of eventfds, and a GPU opened after them has a higher number.
+const MAX_FD_ENTRIES: usize = 16 * 1024;
 const MAX_DRM_FDS: usize = 32;
 const FDINFO_LIMIT: u64 = 16 * 1024;
 const RESCAN: Duration = Duration::from_secs(10);

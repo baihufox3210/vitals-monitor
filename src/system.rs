@@ -7,6 +7,7 @@ mod gpu;
 mod worker;
 
 pub use gpu::gpu_devices;
+use gpu::skip;
 pub use worker::SystemClient;
 
 use std::{
@@ -122,18 +123,21 @@ impl Nvml {
         }
     }
 
-    fn write_snapshot(&self, out: &mut impl Write) -> io::Result<()> {
+    /// Queries only what is shown: every call takes locks in the driver the game is using.
+    fn write_snapshot(&self, skip: u8, out: &mut impl Write) -> io::Result<()> {
+        let want = |field| skip & field == 0;
         let (mut util, mut temp, mut sm_clk, mut mem_clk, mut power, mut fan) =
             (Util::default(), 0, 0, 0, 0, 0);
         let mut mem = Memory::default();
         unsafe {
-            let util_ok = (self.utilization)(self.device, &mut util) == 0;
-            let temp_ok = (self.temp)(self.device, 0, &mut temp) == 0;
-            let sm_ok = (self.clock)(self.device, 0, &mut sm_clk) == 0;
-            let mem_clk_ok = (self.clock)(self.device, 2, &mut mem_clk) == 0;
-            let power_ok = (self.power)(self.device, &mut power) == 0;
-            let fan_ok = self.fan.is_some_and(|f| f(self.device, &mut fan) == 0);
-            let mem_ok = (self.memory)(self.device, &mut mem) == 0;
+            let util_ok = want(skip::UTIL) && (self.utilization)(self.device, &mut util) == 0;
+            let temp_ok = want(skip::TEMP) && (self.temp)(self.device, 0, &mut temp) == 0;
+            let sm_ok = want(skip::CORE_CLOCK) && (self.clock)(self.device, 0, &mut sm_clk) == 0;
+            let mem_clk_ok =
+                want(skip::MEM_CLOCK) && (self.clock)(self.device, 2, &mut mem_clk) == 0;
+            let power_ok = want(skip::POWER) && (self.power)(self.device, &mut power) == 0;
+            let fan_ok = want(skip::FAN) && self.fan.is_some_and(|f| f(self.device, &mut fan) == 0);
+            let mem_ok = want(skip::VRAM) && (self.memory)(self.device, &mut mem) == 0;
 
             let mut field = |ok: bool, v: u64, sep: &str| -> io::Result<()> {
                 if ok {
@@ -197,7 +201,9 @@ pub fn nvml_worker_for(selection: Option<&str>) -> i32 {
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                if nvml.write_snapshot(&mut writer).is_err() {
+                // The line names the fields to leave out; an empty one asks for everything.
+                let skip = line.trim().parse().unwrap_or(0);
+                if nvml.write_snapshot(skip, &mut writer).is_err() {
                     break;
                 }
             }
@@ -348,6 +354,8 @@ struct NvmlClient {
     pending: Option<Instant>,
     /// PCI bus id of the GPU the worker opens; `None` is device index 0.
     pci: Option<String>,
+    /// Fields the worker should not query (see [`gpu::skip`]).
+    skip: u8,
 }
 
 fn worker_command(exe: PathBuf, pci: Option<&str>) -> Command {
@@ -439,10 +447,19 @@ impl NvmlClient {
                 return self.failed();
             }
             Some(_) => {}
-            None => match self.child.as_mut()?.stdin.as_mut()?.write(b"\n") {
-                Ok(1) => self.pending = Some(Instant::now()),
-                Ok(_) | Err(_) => return self.failed(),
-            },
+            None => {
+                let request = format!("{}\n", self.skip);
+                match self
+                    .child
+                    .as_mut()?
+                    .stdin
+                    .as_mut()?
+                    .write(request.as_bytes())
+                {
+                    Ok(n) if n == request.len() => self.pending = Some(Instant::now()),
+                    Ok(_) | Err(_) => return self.failed(),
+                }
+            }
         }
         self.latest
             .filter(|(t, _)| t.elapsed() <= Duration::from_secs(5))
@@ -817,6 +834,7 @@ impl System {
             pid,
             generation: self.game_generation,
             want_util: config.wants_field(Metric::Gpu, "util"),
+            skip: skip::unused(config),
         };
         let snap = self.gpu.sample(wants_gpu || wants_vram, request);
         if wants_gpu {
@@ -1156,6 +1174,21 @@ mod tests {
         // Once the drive answers, reading resumes.
         fs::write(&fifo, "60000\n").unwrap();
         assert_eq!(settle(&mut temp, &good, late), Some(52000));
+    }
+
+    #[test]
+    fn nvml_requests_name_the_hidden_fields() {
+        let mut client = NvmlClient::default();
+        client.skip = 42;
+        // Reports the request back as the utilisation.
+        let echo = "while read -r skip; do echo \"$skip - - - - - - - -\"; done";
+        let start = Instant::now();
+        let mut util = None;
+        while util.is_none() && start.elapsed() < Duration::from_secs(5) {
+            util = client.sample_with(true, worker(echo)).and_then(|s| s.util);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(util, Some(42));
     }
 
     fn worker(script: &str) -> impl FnOnce() -> io::Result<Child> {
