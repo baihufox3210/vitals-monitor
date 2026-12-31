@@ -4,8 +4,10 @@ mod fdinfo;
 #[cfg(test)]
 mod fixture;
 mod gpu;
+mod worker;
 
 pub use gpu::gpu_devices;
+pub use worker::SystemClient;
 
 use std::{
     collections::HashMap,
@@ -16,6 +18,7 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
@@ -600,6 +603,56 @@ impl Sensors {
     }
 }
 
+/// NVMe temperatures. Reading one sends a command to the drive and waits for it, which can take
+/// long while the drive is busy (a game streaming assets), so it happens rarely and on a thread.
+#[derive(Default)]
+struct DriveTemp {
+    /// The one read in flight. It outlives `forget`, so a blocked drive never collects threads.
+    reading: Option<Receiver<Option<u64>>>,
+    next: Option<Instant>,
+    latest: Option<(Instant, u64)>,
+}
+
+impl DriveTemp {
+    const INTERVAL: Duration = Duration::from_secs(10);
+    const MAX_AGE: Duration = Duration::from_secs(30);
+
+    /// The hottest drive in millidegrees, as of the last finished read.
+    fn get(&mut self, paths: &[PathBuf], now: Instant) -> Option<u64> {
+        if let Some(reading) = &self.reading {
+            match reading.try_recv() {
+                Ok(value) => {
+                    self.latest = value.map(|v| (now, v));
+                    self.reading = None;
+                }
+                Err(TryRecvError::Disconnected) => self.reading = None,
+                Err(TryRecvError::Empty) => (),
+            }
+        }
+        if self.reading.is_none() && !paths.is_empty() && self.next.is_none_or(|t| now >= t) {
+            self.next = Some(now + Self::INTERVAL);
+            let paths = paths.to_vec();
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("vitals-nvme".into())
+                .spawn(move || {
+                    let mut buf = String::new();
+                    let hottest = paths.iter().filter_map(|p| numeric(p, &mut buf)).max();
+                    let _ = tx.send(hottest.filter(|t| *t > 0));
+                });
+            self.reading = spawned.is_ok().then_some(rx);
+        }
+        self.latest
+            .filter(|(at, _)| now.saturating_duration_since(*at) <= Self::MAX_AGE)
+            .map(|(_, temp)| temp)
+    }
+
+    fn forget(&mut self) {
+        self.latest = None;
+        self.next = None;
+    }
+}
+
 fn cpufreq_paths(root: &Path) -> Vec<PathBuf> {
     // Many CPUs can share a single policy. Read one frequency per policy on modern
     // kernels and retain the per-CPU fallback for systems exposing only those paths.
@@ -714,6 +767,7 @@ pub struct System {
     game_generation: u64,
     ticks: Option<(u64, u64)>,
     sensors: Discovery<Sensors>,
+    drive_temp: DriveTemp,
     cpufreqs: Discovery<Vec<PathBuf>>,
     nics: Discovery<Vec<String>>,
     proc_prev: Option<(u32, u64, u64)>,
@@ -737,6 +791,7 @@ impl System {
         self.game_changed();
         self.network.previous.clear();
         self.sensors = Discovery::default();
+        self.drive_temp.forget();
         self.cpufreqs = Discovery::default();
         self.nics = Discovery::default();
         if self.buf.capacity() > 16384 {
@@ -1007,16 +1062,11 @@ impl System {
         }
 
         if want_temp {
-            let sensors = self.sensors.get(Instant::now(), || {
-                Sensors::discover(Path::new("/sys/class/hwmon"))
-            });
-            let mut max_temp = 0_u64;
-            for path in &sensors.nvmes {
-                if let Some(t) = numeric(path, &mut self.buf) {
-                    max_temp = max_temp.max(t);
-                }
-            }
-            if max_temp > 0 {
+            let now = Instant::now();
+            let sensors = self
+                .sensors
+                .get(now, || Sensors::discover(Path::new("/sys/class/hwmon")));
+            if let Some(max_temp) = self.drive_temp.get(&sensors.nvmes, now) {
                 push_part(&mut out, |s| {
                     let _ = write!(s, "{}°C", (max_temp + 500) / 1000);
                 });
@@ -1056,14 +1106,57 @@ impl System {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVICE_RESCAN, Discovery, GpuSnapshot, NVML_REPLY_TIMEOUT, NVML_RETRY, Network, NvmlClient,
-        Sensors, System, cpufreq_paths, fixture::Tmp, physical_nics, worker_command,
+        DEVICE_RESCAN, Discovery, DriveTemp, GpuSnapshot, NVML_REPLY_TIMEOUT, NVML_RETRY, Network,
+        NvmlClient, Sensors, System, cpufreq_paths, fixture::Tmp, physical_nics, worker_command,
     };
     use std::{
         fs, io,
         process::{Child, Command, Stdio},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn a_blocked_drive_never_delays_or_multiplies_reads() {
+        let tmp = Tmp::new();
+        tmp.write("a", "41000\n");
+        tmp.write("b", "52000\n");
+        let fifo = tmp.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let settle = |t: &mut DriveTemp, paths: &[_], now| {
+            for _ in 0..500 {
+                t.get(paths, now);
+                if t.reading.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            t.get(paths, now)
+        };
+        let good = [tmp.path().join("a"), tmp.path().join("b")];
+        let start = Instant::now();
+        let mut temp = DriveTemp::default();
+        assert_eq!(settle(&mut temp, &good, start), Some(52000));
+        assert!(temp.reading.is_none(), "not due again yet");
+
+        // Opening a FIFO without a writer blocks, like a drive that does not answer.
+        let blocked = [fifo.clone()];
+        let due = start + DriveTemp::INTERVAL;
+        assert_eq!(temp.get(&blocked, due), Some(52000), "last value stays");
+        temp.forget();
+        let late = due + DriveTemp::MAX_AGE;
+        assert_eq!(temp.get(&good, late), None);
+        assert_eq!(
+            temp.get(&good, late),
+            None,
+            "still waiting on the same read"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Once the drive answers, reading resumes.
+        fs::write(&fifo, "60000\n").unwrap();
+        assert_eq!(settle(&mut temp, &good, late), Some(52000));
+    }
 
     fn worker(script: &str) -> impl FnOnce() -> io::Result<Child> {
         move || {
