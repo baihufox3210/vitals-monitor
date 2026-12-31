@@ -80,10 +80,11 @@ impl Search {
         }
     }
 
-    fn run(&self, probe: &mut GameProbe) -> Option<Game> {
+    /// `hold` keeps a valid automatic choice even if a better one appears.
+    fn run(&self, probe: &mut GameProbe, hold: bool) -> Option<Game> {
         let pid = match self {
             Self::Auto(names) => {
-                probe.find_any(&names.iter().map(String::as_str).collect::<Vec<_>>())
+                probe.find_any(&names.iter().map(String::as_str).collect::<Vec<_>>(), hold)
             }
             Self::Named(name) => probe.find(name),
         }?;
@@ -424,7 +425,7 @@ impl Overlay {
     /// User-initiated recording needs an immediate answer even with the HUD off.
     fn detect_now(&mut self) {
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
-        let game = self.search.run(&mut self.probe);
+        let game = self.search.run(&mut self.probe, self.recorder.is_active());
         self.track(game);
     }
 
@@ -553,9 +554,10 @@ impl Overlay {
             let epoch = hud.scan_epoch;
             let mut probe = hud.probe.for_background_scan();
             let search = Arc::clone(&hud.search);
+            let hold = hud.recorder.is_active();
             let weak = Rc::downgrade(this);
             let task = gio::spawn_blocking(move || {
-                let game = search.run(&mut probe);
+                let game = search.run(&mut probe, hold);
                 (probe, game)
             });
             glib::spawn_future_local(async move {
