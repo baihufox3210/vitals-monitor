@@ -9,7 +9,7 @@ use crate::{
         self, Detection, GnumonState, NgxState, Origin, Process, ProfileState, RecordingReport,
         Source, Status,
     },
-    system::System,
+    system::SystemClient,
 };
 use gtk::{
     Application, DrawingArea, Grid, Label, Orientation, Window, gio,
@@ -109,7 +109,7 @@ pub struct Overlay {
     probe: GameProbe,
     scanning: bool,
     scan_epoch: u64,
-    system: System,
+    system: SystemClient,
     /// The settings as saved or previewed, with no profile applied. Detection, the enable flags
     /// and previews read this one.
     base: Config,
@@ -182,7 +182,7 @@ impl Overlay {
             probe: GameProbe::default(),
             scanning: false,
             scan_epoch: 0,
-            system: System::default(),
+            system: SystemClient::new(&config),
             base: config.clone(),
             config,
             pid: None,
@@ -377,7 +377,7 @@ impl Overlay {
         if self.config.gnumon != config.gnumon {
             self.gnumon.stop();
         }
-        self.system.set_gpu(config.gpu_selection());
+        self.system.configure(&config);
         let layout = Layout::of(&config);
         self.config = config;
         self.last_system = None;
@@ -825,16 +825,19 @@ impl Overlay {
             return;
         }
         self.update_tiles(tiles, frames, capture.filter(|_| output_tile));
+        // Readings requested by an earlier tick; they share this tick's redraw.
+        let now = Instant::now();
+        for (metric, value) in self.system.poll(now).into_iter().flatten() {
+            if let Some(label) = self.labels.get(&metric) {
+                set(label, &value);
+            }
+        }
         if self
             .last_system
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(950))
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(950))
+            && self.system.request(self.pid, now)
         {
-            self.last_system = Some(Instant::now());
-            self.system.sample(&self.config, self.pid, |metric, value| {
-                if let Some(label) = self.labels.get(&metric) {
-                    set(label, &value);
-                }
-            });
+            self.last_system = Some(now);
         }
     }
 
