@@ -26,7 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-type History = Rc<RefCell<VecDeque<(Instant, f64, f64)>>>;
+/// When, average and peak (ms). NaN values mark a gap: frame data stopped there.
+type Points = VecDeque<(Instant, f64, f64)>;
+type History = Rc<RefCell<Points>>;
 const SPAN: Duration = Duration::from_secs(30);
 
 /// Everything `rebuild` turns into widgets or surface geometry.
@@ -975,20 +977,7 @@ impl Overlay {
                 }
                 let updated = if self.graph.is_some() {
                     let mut history = self.history.borrow_mut();
-                    let updated = if let Some((peak, avg)) =
-                        frames.and_then(|f| f.batch_peak_ms.map(|p| (p, f.average_ms)))
-                    {
-                        history.push_back((Instant::now(), avg, peak));
-                        true
-                    } else if frames.is_none() && !history.is_empty() {
-                        history.clear();
-                        true
-                    } else {
-                        false
-                    };
-                    while history.front().is_some_and(|s| s.0.elapsed() > SPAN) {
-                        history.pop_front();
-                    }
+                    let updated = advance(&mut history, frames, Instant::now());
                     if let Some((Some(scale), _)) = &self.frame_caption {
                         set(scale, &format!("30s   0–{:.0} ms", chart_scale(&history)));
                     }
@@ -997,7 +986,8 @@ impl Overlay {
                     false
                 };
                 if let Some(waiting) = &self.frame_waiting {
-                    waiting.set_visible(frames.is_none());
+                    // Earlier frames stay readable through a freeze or a loading screen.
+                    waiting.set_visible(frames.is_none() && self.history.borrow().is_empty());
                 }
                 if let Some((_, Some(peak))) = &self.frame_caption {
                     let want_p95 = self.config.wants_field(Metric::FrameTime, "p95");
@@ -1081,7 +1071,35 @@ fn hud_label(text: &str, class: &str, align: f32) -> Label {
     label
 }
 
-fn chart_scale(history: &VecDeque<(Instant, f64, f64)>) -> f64 {
+/// Adds this tick to the graph and says whether it needs drawing. Missing data leaves a gap instead
+/// of erasing the frames that led to it; they scroll out after `SPAN`.
+fn advance(history: &mut Points, frames: Option<Frames>, now: Instant) -> bool {
+    let mut updated = false;
+    match frames {
+        Some(f) => {
+            if let Some(peak) = f.batch_peak_ms {
+                history.push_back((now, f.average_ms, peak));
+                updated = true;
+            }
+        }
+        None if !history.is_empty() => {
+            if history.back().is_some_and(|s| !s.2.is_nan()) {
+                history.push_back((now, f64::NAN, f64::NAN));
+            }
+            updated = true;
+        }
+        None => (),
+    }
+    while history
+        .front()
+        .is_some_and(|s| now.saturating_duration_since(s.0) > SPAN || s.2.is_nan())
+    {
+        history.pop_front();
+    }
+    updated
+}
+
+fn chart_scale(history: &Points) -> f64 {
     let peak = history.iter().map(|s| s.2).fold(0_f64, f64::max);
     (peak * 1.1 / 10.).ceil().max(4.) * 10.
 }
@@ -1098,7 +1116,7 @@ fn chart(history: History) -> DrawingArea {
     graph.add_css_class("chart");
     graph.add_css_class("frame-grid");
     graph.set_tooltip_text(Some(
-        "Last 30 seconds. Bright: sampled spikes. Dim: rolling average. Measured at NGX Evaluate.",
+        "Last 30 seconds. Bright: sampled spikes. Dim: rolling average. Gaps: no frame data. Measured at NGX Evaluate.",
     ));
     graph.set_draw_func(move |area, cr, width, height| {
         let (w, h) = (f64::from(width), f64::from(height));
@@ -1117,13 +1135,18 @@ fn chart(history: History) -> DrawingArea {
         for (peak, alpha) in [(false, 0.32), (true, 1.)] {
             color(alpha);
             cr.set_line_width(if peak { 1.8 } else { 1. });
-            for (i, &(time, average, high)) in history.iter().enumerate() {
+            let mut pen_down = false;
+            for &(time, average, high) in history.iter() {
+                if high.is_nan() {
+                    pen_down = false;
+                    continue;
+                }
                 let x = w * (1. - time.elapsed().as_secs_f64() / SPAN.as_secs_f64());
                 let y = h * (1. - if peak { high } else { average } / max);
-                if i == 0 {
-                    cr.move_to(x, y);
-                } else {
+                if std::mem::replace(&mut pen_down, true) {
                     cr.line_to(x, y);
+                } else {
+                    cr.move_to(x, y);
                 }
             }
             let _ = cr.stroke();
@@ -1140,8 +1163,12 @@ fn hover_allowed(visible: bool, preview: bool, preference: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, hover_allowed, recording_sample, resolve_profile};
+    use super::{
+        Layout, Points, SPAN, advance, chart_scale, hover_allowed, recording_sample,
+        resolve_profile,
+    };
     use crate::{config::Config, frames::Frames, profiles::ProfileStore, recording::OutputSource};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn only_layout_changes_rebuild_the_body() {
@@ -1236,6 +1263,44 @@ mod tests {
         assert!(config.auto_detect && config.overlay);
         assert_eq!(config.gpu, "pci:0000:03:00.0");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_frames_leave_one_gap_and_history_ages_out() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let frame = |peak| {
+            Some(Frames {
+                average_ms: 10.,
+                batch_peak_ms: peak,
+                ..Frames::default()
+            })
+        };
+        let mut history = Points::new();
+        assert!(!advance(&mut history, None, start), "nothing to draw yet");
+        assert!(advance(&mut history, frame(Some(90.)), start));
+        assert!(!advance(&mut history, frame(None), at(1)), "no new rows");
+        // A freeze keeps the spike, adds a single gap and keeps scrolling.
+        assert!(advance(&mut history, None, at(4)));
+        assert!(advance(&mut history, None, at(5)));
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            chart_scale(&history),
+            100.,
+            "a gap does not affect the scale"
+        );
+        assert!(advance(&mut history, frame(Some(12.)), at(6)));
+        assert_eq!(history.len(), 3);
+        // The gap goes with the last point before it.
+        advance(
+            &mut history,
+            frame(None),
+            start + SPAN + Duration::from_secs(1),
+        );
+        assert_eq!(history.len(), 1);
+        assert!(advance(&mut history, None, at(60)), "one draw to erase it");
+        assert!(history.is_empty());
+        assert!(!advance(&mut history, None, at(61)));
     }
 
     #[test]
