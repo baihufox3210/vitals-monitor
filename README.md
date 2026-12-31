@@ -119,7 +119,7 @@ Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.c
 
 The GTK and DMS editors merge independent changes to metrics and their fields by ID. If two windows make incompatible changes to the same position, reload the settings before retrying the reorder. Settings and profiles each have a 4 MiB limit. An oversized save leaves the existing file intact.
 
-By default the HUD hides while your pointer is over it, including in game, and once hidden it lets clicks through to the game. On Wayland the HUD can briefly catch pointer input as the cursor enters it or during short input probes, which may affect a click. If you turn off hover hiding, the HUD stays visible and remains click-through at all times. Automatic game detection works for Wine and Proton games and for native games launched through Steam. For any other game, set the target process manually.
+By default the HUD hides while your pointer is over it, including in game, and once hidden it lets clicks through to the game. On Wayland the HUD can briefly catch pointer input as the cursor enters it or during short input probes, which may affect a click. If you turn off hover hiding, the HUD stays visible and remains click-through at all times. Automatic game detection works for Wine and Proton games and for native games launched through Steam. For any other game, set the target process manually. If a clearly larger game process appears while a launcher is being tracked, the HUD switches to it within about 25 seconds, except during a recording.
 
 ### Game profiles and recordings
 

@@ -713,6 +713,16 @@ impl Candidate {
             std::cmp::Reverse(self.process.pid),
         )
     }
+
+    /// Clearly a better choice than `current`: Steam evidence it lacks, or over twice its size.
+    /// The margin keeps similar processes from trading places.
+    fn outranks(&self, current: &Self) -> bool {
+        match (self.launch.is_some(), current.launch.is_some()) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => self.rss / 2 > current.rss,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -723,7 +733,14 @@ pub struct GameProbe {
     /// Empty means the real `/proc`; tests point this at a synthetic tree.
     root: String,
     detected: Option<Candidate>,
+    /// When a valid choice is next compared with everything else that runs.
+    review_at: Option<Instant>,
+    /// A better candidate seen by the last review; it must win the next one too.
+    challenger: Option<Identity>,
 }
+
+/// How often a tracked game is compared with newer processes, e.g. the game its launcher started.
+const REVIEW: Duration = Duration::from_secs(12);
 
 fn argv0(cmdline: &[u8]) -> &[u8] {
     cmdline.split(|b| *b == 0).next().unwrap_or_default()
@@ -788,6 +805,8 @@ impl GameProbe {
         Self {
             pid: self.pid,
             detected: self.detected,
+            review_at: self.review_at,
+            challenger: self.challenger,
             root: self.root.clone(),
             path: std::mem::take(&mut self.path),
             buf: std::mem::take(&mut self.buf),
@@ -967,17 +986,47 @@ impl GameProbe {
         found
     }
 
+    fn review(&mut self, known: Candidate, blacklist: &[&str]) {
+        let better = self.scan(blacklist).filter(|best| {
+            best.process != known.process
+                && self
+                    .identity(known.process.pid)
+                    .is_some_and(|(_, rss)| best.outranks(&Candidate { rss, ..known }))
+        });
+        match better {
+            Some(best) if self.challenger == Some(best.process) => {
+                self.detected = Some(best);
+                self.challenger = None;
+            }
+            other => self.challenger = other.map(|c| c.process),
+        }
+    }
+
     /// Find a running game owned by this user, excluding blacklisted executable names.
     ///
     /// A process qualifies with a Windows-form argv0 set by Wine (`X:\...\name.exe`), or with a
     /// nonzero Steam app ID matching a live same-user `reaper SteamLaunch AppId=N`. Ordinary
-    /// desktop and system processes never qualify. The result stays fixed while it is valid.
-    pub fn find_any(&mut self, blacklist: &[&str]) -> Option<u32> {
+    /// desktop and system processes never qualify. The result stays fixed while it is valid, unless
+    /// two reviews in a row find the same clearly better process (a game started by a launcher
+    /// that stays open). `hold` skips reviews, so a recording keeps its game.
+    pub fn find_any(&mut self, blacklist: &[&str], hold: bool) -> Option<u32> {
+        self.find_any_at(blacklist, hold, Instant::now())
+    }
+
+    fn find_any_at(&mut self, blacklist: &[&str], hold: bool, now: Instant) -> Option<u32> {
         if let Some(known) = self.detected
             && self.still_valid(known, blacklist)
         {
-            return Some(known.process.pid);
+            if hold {
+                self.challenger = None;
+            } else if self.review_at.is_none_or(|at| now >= at) {
+                self.review_at = Some(now + REVIEW);
+                self.review(known, blacklist);
+            }
+            return self.detected.map(|c| c.process.pid);
         }
+        self.review_at = Some(now + REVIEW);
+        self.challenger = None;
         self.detected = self.scan(blacklist);
         self.detected.map(|c| c.process.pid)
     }
@@ -985,8 +1034,8 @@ impl GameProbe {
 
 #[cfg(test)]
 mod probe_tests {
-    use super::GameProbe;
-    use std::{fs, path::PathBuf};
+    use super::{GameProbe, REVIEW};
+    use std::{fs, path::PathBuf, time::Instant};
 
     /// A synthetic `/proc` tree; nothing touches real processes.
     struct Proc(PathBuf);
@@ -1070,10 +1119,10 @@ mod probe_tests {
             .add(404, &["notes.exe"], &[], 7, 9_000_000)
             .add(405, &["./build/App.EXE"], &[], 7, 9_000_000)
             .add(406, &["C:game.exe"], &[], 7, 9_000_000);
-        assert_eq!(proc.probe().find_any(&[]), None);
+        assert_eq!(proc.probe().find_any(&[], false), None);
         // PID 1 never qualifies, whatever it looks like.
         proc.add(1, &["Z:\\init\\Game.exe"], &[], 1, 9_000_000);
-        assert_eq!(proc.probe().find_any(&[]), None);
+        assert_eq!(proc.probe().find_any(&[], false), None);
     }
 
     #[test]
@@ -1086,8 +1135,11 @@ mod probe_tests {
             8,
             4_000_000,
         );
-        assert_eq!(proc.probe().find_any(&[]), Some(500));
-        assert_eq!(proc.probe().find_any(&["client-win64-shipping.EXE"]), None);
+        assert_eq!(proc.probe().find_any(&[], false), Some(500));
+        assert_eq!(
+            proc.probe().find_any(&["client-win64-shipping.EXE"], false),
+            None
+        );
     }
 
     #[test]
@@ -1097,7 +1149,7 @@ mod probe_tests {
             .add(601, &["/usr/bin/python3", "proton"], APP, 9, 9_000_000)
             .add(602, &["pressure-vessel-wrap"], APP, 9, 9_000_000)
             .add(603, &["/games/zero"], &["SteamAppId=0"], 9, 9_000_000);
-        assert_eq!(proc.probe().find_any(&[]), None);
+        assert_eq!(proc.probe().find_any(&[], false), None);
         proc.add(
             599,
             &["reaper", "SteamLaunch", "AppId=999", "--", "x"],
@@ -1105,11 +1157,11 @@ mod probe_tests {
             9,
             1,
         );
-        assert_eq!(proc.probe().find_any(&[]), None, "mismatched app ID");
+        assert_eq!(proc.probe().find_any(&[], false), None, "mismatched app ID");
         proc.add(599, &["reaper", "AppId=1234", "--", "x"], APP, 9, 1);
-        assert_eq!(proc.probe().find_any(&[]), None, "not a SteamLaunch");
+        assert_eq!(proc.probe().find_any(&[], false), None, "not a SteamLaunch");
         proc.add(599, LAUNCH, APP, 9, 1);
-        assert_eq!(proc.probe().find_any(&[]), Some(600));
+        assert_eq!(proc.probe().find_any(&[], false), Some(600));
     }
 
     #[test]
@@ -1119,13 +1171,17 @@ mod probe_tests {
             .add(600, &["/games/game.x86_64"], APP, 10, 500)
             .add(700, &["Z:\\g\\Plain.exe"], &[], 10, 9_000_000);
         let mut probe = proc.probe();
-        assert_eq!(probe.find_any(&[]), Some(600), "launch outranks size");
+        assert_eq!(
+            probe.find_any(&[], false),
+            Some(600),
+            "launch outranks size"
+        );
         // A different launch reusing the reaper's PID does not keep the native match alive.
         proc.add(599, &["reaper", "SteamLaunch", "AppId=77"], APP, 50, 1);
-        assert_eq!(probe.find_any(&[]), Some(700));
+        assert_eq!(probe.find_any(&[], false), Some(700));
         proc.remove(599);
         proc.remove(700);
-        assert_eq!(probe.find_any(&[]), None, "stale native match");
+        assert_eq!(probe.find_any(&[], false), None, "stale native match");
     }
 
     #[test]
@@ -1134,10 +1190,10 @@ mod probe_tests {
         proc.add(599, LAUNCH, APP, 9, 1)
             .add(600, &["/games/launcher"], APP, 10, 500);
         let mut probe = proc.probe();
-        let pid = probe.find_any(&[]).unwrap();
+        let pid = probe.find_any(&[], false).unwrap();
         let first = probe.identify(pid).unwrap();
         proc.add(600, &["/games/actual"], APP, 10, 500);
-        let pid = probe.find_any(&[]).unwrap();
+        let pid = probe.find_any(&[], false).unwrap();
         let game = probe.identify(pid).unwrap();
         assert_eq!(first.key(), game.key());
         assert_eq!(game.exe, "actual");
@@ -1149,10 +1205,10 @@ mod probe_tests {
         proc.add(599, LAUNCH, APP, 9, 1)
             .add(600, &["/games/game.x86_64"], APP, 10, 500);
         let mut probe = proc.probe();
-        assert_eq!(probe.find_any(&[]), Some(600));
+        assert_eq!(probe.find_any(&[], false), Some(600));
         // Same PID and start time, but the new image carries a different app ID.
         proc.add(600, &["/games/game.x86_64"], &["SteamAppId=77"], 10, 500);
-        assert_eq!(probe.find_any(&[]), None);
+        assert_eq!(probe.find_any(&[], false), None);
     }
 
     #[test]
@@ -1161,11 +1217,11 @@ mod probe_tests {
         proc.add(599, LAUNCH, APP, 9, 1)
             .add(800, &["Z:\\g\\Proton.exe"], APP, 10, 10);
         let mut probe = proc.probe();
-        assert_eq!(probe.find_any(&[]), Some(800));
+        assert_eq!(probe.find_any(&[], false), Some(800));
         proc.remove(599);
-        assert_eq!(probe.find_any(&[]), Some(800));
+        assert_eq!(probe.find_any(&[], false), Some(800));
         proc.remove(800);
-        assert_eq!(probe.find_any(&[]), None);
+        assert_eq!(probe.find_any(&[], false), None);
     }
 
     #[test]
@@ -1175,25 +1231,68 @@ mod probe_tests {
             .add(902, &["Z:\\c\\Twin.exe"], &[], 10, 5000)
             .add(901, &["Z:\\b\\Big.exe"], &[], 10, 5000);
         let mut probe = proc.probe();
-        assert_eq!(probe.find_any(&[]), Some(901), "larger rss, then lower PID");
+        assert_eq!(
+            probe.find_any(&[], false),
+            Some(901),
+            "larger rss, then lower PID"
+        );
         proc.add(903, &["Z:\\d\\Huge.exe"], &[], 11, 9_000_000);
         let mut scanning = probe.for_background_scan();
         assert_eq!(
-            scanning.find_any(&[]),
+            scanning.find_any(&[], false),
             Some(901),
             "worker keeps the cached game"
         );
         assert_eq!(
-            probe.find_any(&[]),
+            probe.find_any(&[], false),
             Some(901),
             "a simultaneous record-start keeps the cached game too"
         );
         proc.add(901, &["Z:\\b\\Big.exe"], &[], 99, 5000);
         assert_eq!(
-            probe.find_any(&[]),
+            probe.find_any(&[], false),
             Some(903),
             "reused PID triggers a rescan"
         );
+    }
+
+    #[test]
+    fn a_game_replaces_the_launcher_that_stays_open_after_two_reviews() {
+        let proc = desktop("launcher");
+        proc.add(500, &["Z:\\g\\Launcher.exe"], &[], 8, 1000);
+        let mut probe = proc.probe();
+        let start = Instant::now();
+        let at = |n: u32| start + REVIEW * n;
+        assert_eq!(probe.find_any_at(&[], false, start), Some(500));
+        // Not clearly larger: never replaces it.
+        proc.add(501, &["Z:\\g\\Helper.exe"], &[], 9, 1500);
+        for n in 1..4 {
+            assert_eq!(probe.find_any_at(&[], false, at(n)), Some(500));
+        }
+        proc.add(600, &["Z:\\g\\Game.exe"], &[], 9, 9_000_000);
+        for n in 4..7 {
+            assert_eq!(probe.find_any_at(&[], true, at(n)), Some(500), "held");
+        }
+        assert_eq!(probe.find_any_at(&[], false, at(7)), Some(500));
+        assert_eq!(probe.find_any_at(&[], false, at(7)), Some(500), "not due");
+        // The pending challenger survives the trip through a background worker.
+        let mut worker = probe.for_background_scan();
+        assert_eq!(worker.find_any_at(&[], false, at(8)), Some(600));
+        assert_eq!(worker.find_any_at(&[], false, at(9)), Some(600));
+    }
+
+    #[test]
+    fn a_steam_game_is_not_replaced_by_a_larger_process_without_a_launch() {
+        let proc = desktop("launch-review");
+        proc.add(599, LAUNCH, APP, 9, 1)
+            .add(600, &["/games/game.x86_64"], APP, 10, 500);
+        let mut probe = proc.probe();
+        let start = Instant::now();
+        assert_eq!(probe.find_any_at(&[], false, start), Some(600));
+        proc.add(700, &["Z:\\g\\Other.exe"], &[], 10, 9_000_000);
+        for n in 1..4 {
+            assert_eq!(probe.find_any_at(&[], false, start + REVIEW * n), Some(600));
+        }
     }
 
     #[test]
@@ -1217,7 +1316,7 @@ mod probe_tests {
                 100,
             );
         let mut probe = proc.probe();
-        assert_eq!(probe.find_any(&[]), Some(600));
+        assert_eq!(probe.find_any(&[], false), Some(600));
         let native = probe.identify(600).unwrap();
         assert_eq!(
             (native.exe.as_str(), native.steam_app_id),
