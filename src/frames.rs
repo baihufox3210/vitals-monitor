@@ -12,6 +12,11 @@ const TAIL: u64 = 16 * 1024;
 const MAX_READ: u64 = 128 * 1024;
 // A game may truncate and refill its file between polls without changing the inode.
 const OVERLAP: usize = 128;
+/// Rates and averages follow the last second of frames.
+const RATE_MS: f64 = 1000.;
+/// Percentiles and the peak need more: P99 of fewer than 100 frames is just the slowest one.
+const STATS_MS: f64 = 10_000.;
+const MAX_STATS: usize = 16_384;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Frames {
@@ -58,6 +63,8 @@ pub struct FrameTail {
     id: (u64, u64),
     cursor: TailCursor,
     samples: VecDeque<FrameSample>,
+    /// Log time and frame time (ms) of the last `STATS_MS`.
+    window: VecDeque<(f64, f64)>,
     saw_frame_row: bool,
     summary: Option<SecondSummary>,
     sr_res: Option<(u32, u32)>,
@@ -316,6 +323,7 @@ impl FrameTail {
 
     fn clear_measurements(&mut self) {
         self.samples.clear();
+        self.window.clear();
         self.saw_frame_row = false;
         self.summary = None;
         self.cached = None;
@@ -420,6 +428,7 @@ impl FrameTail {
             };
             if line.contains("==== session") {
                 self.samples.clear();
+                self.window.clear();
                 self.saw_frame_row = false;
                 self.summary = None;
                 self.sr_res = None;
@@ -430,6 +439,7 @@ impl FrameTail {
             }
             if line.starts_with("# cap:") {
                 self.samples.clear();
+                self.window.clear();
                 self.saw_frame_row = false;
                 self.summary = None;
                 batch_peak = None;
@@ -453,6 +463,7 @@ impl FrameTail {
             if let Some(summary) = parse_second(line) {
                 if !self.saw_frame_row {
                     self.samples.clear();
+                    self.window.clear();
                     batch_peak = None;
                 }
                 self.saw_frame_row = false;
@@ -495,6 +506,7 @@ impl FrameTail {
                 .unwrap_or(0);
             if self.samples.back().is_some_and(|s| s.t > t) {
                 self.samples.clear();
+                self.window.clear();
                 batch_peak = None;
             }
             self.saw_frame_row = true;
@@ -508,9 +520,16 @@ impl FrameTail {
                 sr_ms,
                 fg_ms,
             });
-            while self.samples.len() > 4096 || self.samples.front().is_some_and(|s| s.t < t - 1000.)
+            while self.samples.len() > 4096
+                || self.samples.front().is_some_and(|s| s.t < t - RATE_MS)
             {
                 self.samples.pop_front();
+            }
+            self.window.push_back((t, dt));
+            while self.window.len() > MAX_STATS
+                || self.window.front().is_some_and(|w| w.0 < t - STATS_MS)
+            {
+                self.window.pop_front();
             }
             batch_peak = Some(batch_peak.map_or(dt, |p| p.max(dt)));
         }
@@ -535,17 +554,14 @@ impl FrameTail {
                 });
             }
             let mut sum = 0.0_f64;
-            let mut peak = 0.0_f64;
             let mut gen_sum = 0_u32;
             let mut max_n = 0_u8;
             let mut sr_sum = 0.0_f64;
             let mut sr_cnt = 0_u32;
             let mut fg_sum = 0.0_f64;
             let mut fg_cnt = 0_u32;
-            self.scratch.clear();
             for s in &self.samples {
                 sum += s.dt;
-                peak = peak.max(s.dt);
                 gen_sum += u32::from(s.generated);
                 max_n = max_n.max(s.generated);
                 if s.sr_ms > 0. {
@@ -556,11 +572,12 @@ impl FrameTail {
                     fg_sum += f64::from(s.fg_ms);
                     fg_cnt += 1;
                 }
-                self.scratch.push(s.dt);
             }
             if sum > 0. {
                 let count = self.samples.len() as f64;
-                self.scratch.sort_by(f64::total_cmp);
+                self.scratch.clear();
+                self.scratch.extend(self.window.iter().map(|w| w.1));
+                self.scratch.sort_unstable_by(f64::total_cmp);
                 let len = self.scratch.len();
                 // Nearest rank, just like the recording histogram. Ranks start at one.
                 let percentile = |p: usize| self.scratch[(len * p).div_ceil(100) - 1];
@@ -571,7 +588,7 @@ impl FrameTail {
                     render: 1000. * count / sum,
                     generated: (gen_sum > 0).then(|| 1000. * (count + f64::from(gen_sum)) / sum),
                     average_ms: sum / count,
-                    peak_ms: Some(peak),
+                    peak_ms: self.scratch.last().copied(),
                     batch_peak_ms: batch_peak,
                     p50_ms,
                     p95_ms,
@@ -1383,6 +1400,43 @@ mod tests {
                 assert_eq!(sample.p95_ms, Some(p95));
                 assert_eq!(sample.low_1pct_fps, Some(1000. / p99));
             }
+        });
+    }
+
+    #[test]
+    fn percentiles_cover_ten_seconds_while_the_rate_follows_the_last() {
+        with_log("stats-window", |path, file| {
+            let mut tail = FrameTail::default();
+            let (mut t, mut n) = (0., 0);
+            let mut second = |tail: &mut FrameTail, spike: bool| {
+                for i in 0..50 {
+                    n += 1;
+                    let dt = if spike && i == 0 { 100. } else { 20. };
+                    t += 20.;
+                    writeln!(file, "{n} {t} {dt} - - 0").unwrap();
+                }
+                tail.sample(path).unwrap()
+            };
+            for _ in 0..5 {
+                second(&mut tail, false);
+            }
+            second(&mut tail, true);
+            for _ in 0..2 {
+                second(&mut tail, false);
+            }
+            // One slow frame in 400 is a peak, not the 1% low.
+            let sample = second(&mut tail, false);
+            assert_eq!(sample.peak_ms, Some(100.));
+            assert_eq!(sample.low_1pct_fps, Some(50.));
+            assert!((sample.render - 50.).abs() < 0.01, "rate stays recent");
+            for _ in 0..8 {
+                second(&mut tail, false);
+            }
+            assert_eq!(
+                second(&mut tail, false).peak_ms,
+                Some(20.),
+                "spike aged out"
+            );
         });
     }
 

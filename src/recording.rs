@@ -16,7 +16,7 @@
 //! three frame-time cells came from:
 //! * `raw`: computed from raw frame times fed via `frame_times()` since the previous row
 //!   (mean/peak exact, P95 approximate, see below); `frame_samples` is that count;
-//! * `reported`: caller-supplied window values (e.g. a rolling 30 s figure) copied verbatim;
+//! * `reported`: caller-supplied window values (e.g. a rolling 10 s figure) copied verbatim;
 //!   these are NOT per-interval or whole-session values.
 //!
 //! The summary's `frame_time.p95_ms_approx` exists only when raw frame times were supplied
