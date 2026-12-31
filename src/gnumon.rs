@@ -7,6 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The most output one sample consumes. A pipe holds 64 KiB, so this only bounds the time spent on
+/// a CLI that writes faster than it is read.
+const MAX_READ: usize = 256 * 1024;
+
 /// What the last sample found, for the diagnostics view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fault {
@@ -98,13 +102,22 @@ impl Gnumon {
         }
         let output = self.child.as_mut()?.stdout.as_mut()?;
         let mut bytes = [0u8; 16384];
-        match output.read(&mut bytes) {
-            Ok(n) if n > 0 => self.buffer.extend_from_slice(&bytes[..n]),
-            Err(e) if e.kind() != ErrorKind::WouldBlock => {
-                self.stop();
-                return None;
+        // Drain the pipe: leaving rows behind makes the reading lag and eventually blocks the CLI.
+        let mut total = 0;
+        while total < MAX_READ {
+            match output.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buffer.extend_from_slice(&bytes[..n]);
+                    total += n;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => (),
+                Err(_) => {
+                    self.stop();
+                    return None;
+                }
             }
-            _ => (),
         }
         if let Some(end) = self.buffer.iter().rposition(|b| *b == b'\n') {
             for line in self.buffer[..end].split(|b| *b == b'\n') {
@@ -151,5 +164,46 @@ impl Gnumon {
 impl Drop for Gnumon {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gnumon;
+    use std::{
+        fs::{self, File},
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn one_sample_drains_a_backlog_larger_than_one_read() {
+        let ring = format!("/dev/shm/gnumon_ring_{}", std::process::id());
+        let _ = fs::remove_file(&ring);
+        File::create(&ring).unwrap();
+        let mut gnumon = Gnumon::default();
+        let script = std::env::temp_dir().join(format!("vitals-gnumon-{}", std::process::id()));
+        fs::write(
+            &script,
+            "#!/bin/sh\necho FPS,pad\ni=1\nwhile [ $i -le 400 ]; do printf '%d,%0100d\\n' $i 0; i=$((i+1)); done\nexec sleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pid = Some(std::process::id());
+        // Start the CLI, let every row (over 40 KB) reach the pipe, then sample once. Another
+        // test's fork can briefly hold the script open for writing, which delays the start.
+        let start = Instant::now();
+        while gnumon.child.is_none() && start.elapsed() < Duration::from_secs(10) {
+            gnumon.retry = None;
+            gnumon.sample(&script, pid);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let fps = gnumon.sample(&script, pid);
+        gnumon.stop();
+        let _ = fs::remove_file(ring);
+        let _ = fs::remove_file(script);
+        assert_eq!(fps, Some(400.));
     }
 }
