@@ -9,6 +9,7 @@ Item {
     visible: false
     required property bool live
     signal targetRequired
+    signal profileSaved
     readonly property string executable: Quickshell.env("HOME") + "/.local/bin/vitals-monitor"
     property var draft: null
     property string operation: ""
@@ -174,6 +175,10 @@ Item {
         }
     }
 
+    function statusRow(label) {
+        return diagnostics?.rows?.find(row => row.label === label) ?? null;
+    }
+
     function missing(code) {
         return code === 127 ? "找不到 Vitals Monitor，請確認已安裝至 ~/.local/bin/vitals-monitor。" : "";
     }
@@ -260,6 +265,8 @@ Item {
                 Qt.callLater(loadProfiles);
             return;
         }
+        if (op === "save")
+            profileSaved();
         profileFailed = false;
         profileMessage = profileOutput.text.trim() || (op === "save" ? "設定檔已儲存。" : "設定檔已移除。");
         // Not restarted from inside onExited: the process has not finished tearing down yet.
@@ -323,7 +330,7 @@ Item {
     function run(op) {
         if (closing || busy || (op !== "read" && !draft))
             return;
-        if ((op === "apply" || op === "preview") && !draft.target.trim()) {
+        if ((op === "apply" || op === "preview") && !draft.auto_detect && !draft.target.trim()) {
             targetRequired();
             failed = true;
             message = "請輸入遊戲執行檔名稱。";
@@ -446,7 +453,7 @@ Item {
         onExited: (code, status) => session.finish(code, status)
     }
 
-    // Only a visible diagnostics view starts this (see SourcesPage); nothing runs it otherwise.
+    // Only a visible diagnostics view starts this (see StatusPoll); nothing runs it otherwise.
     Process {
         id: statusRequest
         stdout: StdioCollector {

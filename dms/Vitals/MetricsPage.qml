@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Shapes
 import qs.Common
 
 Item {
@@ -103,6 +102,10 @@ Item {
         }
     }
 
+    HudControls.Surface {
+        anchors.fill: rows
+    }
+
     ColumnLayout {
         id: rows
         width: parent.width
@@ -110,18 +113,26 @@ Item {
         Repeater {
             id: tiles
             model: metrics.session.draft?.tiles.length ?? 0
-            delegate: HudControls.Card {
+            delegate: ColumnLayout {
                 id: row
                 required property int index
                 readonly property var tile: metrics.session.draft.tiles[index]
                 readonly property string label: metrics.metricNames[tile.metric] || tile.metric
                 readonly property bool hasDetails: tile.enabled && tile.fields.length > 0
                 readonly property bool detailsOpen: hasDetails && metrics.collapsedMetrics[tile.metric] === false
-                flat: true
+                Layout.fillWidth: true
+                spacing: 0
                 opacity: metrics.dragFrom === index ? 0.38 : 1
 
+                HudControls.Rule {
+                    Layout.leftMargin: 14
+                    Layout.rightMargin: 14
+                    opacity: row.index > 0 ? 1 : 0
+                }
                 RowLayout {
                     Layout.fillWidth: true
+                    Layout.leftMargin: 6
+                    Layout.rightMargin: 12
                     Layout.minimumHeight: metrics.rowHeight
                     spacing: 8
                     Item {
@@ -193,37 +204,12 @@ Item {
                         }
                         Accessible.description: row.detailsOpen ? "收合細項" : "展開細項"
                         rightPadding: row.hasDetails ? 29 : 12
-                        Shape {
+                        HudControls.Chevron {
                             anchors.right: parent.right
                             anchors.rightMargin: 10
                             anchors.verticalCenter: parent.verticalCenter
-                            width: 10
-                            height: 10
                             visible: row.hasDetails
                             rotation: row.detailsOpen ? 0 : -90
-                            Behavior on rotation {
-                                NumberAnimation {
-                                    duration: 180
-                                    easing.type: Easing.OutCubic
-                                }
-                            }
-                            ShapePath {
-                                strokeWidth: 1.4
-                                strokeColor: Theme.surfaceVariantText
-                                fillColor: "transparent"
-                                capStyle: ShapePath.RoundCap
-                                joinStyle: ShapePath.RoundJoin
-                                startX: 2
-                                startY: 4
-                                PathLine {
-                                    x: 5
-                                    y: 7
-                                }
-                                PathLine {
-                                    x: 8
-                                    y: 4
-                                }
-                            }
                         }
                         onClicked: metrics.collapseRequested(row.tile.metric, row.detailsOpen)
                     }
@@ -236,7 +222,8 @@ Item {
                 }
                 Item {
                     Layout.fillWidth: true
-                    Layout.leftMargin: 42
+                    Layout.leftMargin: 48
+                    Layout.rightMargin: 12
                     Layout.preferredHeight: reveal * detailRows.implicitHeight
                     visible: reveal > 0
                     clip: true
@@ -248,10 +235,13 @@ Item {
                             easing.type: Easing.InOutCubic
                         }
                     }
-                    ColumnLayout {
+                    GridLayout {
                         id: detailRows
                         width: parent.width
-                        spacing: 0
+                        columns: 2
+                        uniformCellWidths: true
+                        columnSpacing: 4
+                        rowSpacing: 0
                         opacity: parent.reveal
                         Repeater {
                             model: row.tile.fields.length
@@ -266,9 +256,6 @@ Item {
                             }
                         }
                     }
-                }
-                HudControls.Rule {
-                    Layout.leftMargin: 42
                 }
                 property alias sortGrip: grip
             }

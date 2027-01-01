@@ -24,7 +24,7 @@
 - Configure metrics, placement, sources and CSS in the DMS dashboard or GTK settings window.
 - Preview changes before applying them; reorder metrics by dragging their handles.
 
-Frame metrics depend on available NGX logs or GNUMON capture data. The Sources page shows the tracked process, frame data provenance and the age of the last usable sample.
+Frame metrics depend on available NGX logs or GNUMON capture data. The Games page shows the tracked process, and the Sources page shows where frame data comes from and any problem with it.
 
 ## Requirements
 
@@ -125,7 +125,7 @@ By default the HUD hides while your pointer is over it, including in game, and o
 
 ### Game detection
 
-Turn on automatic detection in Placement to follow whichever game is running. It recognises:
+Automatic detection follows whichever game is running. It is on by default for new installs; change it under Games. It recognises:
 
 - Wine and Proton games, from any launcher
 - Native games launched through Steam
@@ -148,7 +148,7 @@ vitals-monitor --profiles save "My native game" exe:mygame
 vitals-monitor --profiles list
 ```
 
-Start or stop recording from Sources or the command line. Recording follows the selected game even with the HUD hidden, pauses during a settings preview, and finishes when the tracked process exits or changes. The CSV samples once per second and identifies measured GNUMON output FPS and estimated NGX output FPS. The JSON summary reports an approximate session P95 when the recording includes raw NGX frame times. Both files are saved under `$XDG_STATE_HOME/vitals-monitor/sessions` (normally `~/.local/state/vitals-monitor/sessions`).
+Start or stop recording from Recording or the command line. Recording follows the selected game even with the HUD hidden, pauses during a settings preview, and finishes when the tracked process exits or changes. The CSV samples once per second and identifies measured GNUMON output FPS and estimated NGX output FPS. The JSON summary reports an approximate session P95 when the recording includes raw NGX frame times. Both files are saved under `$XDG_STATE_HOME/vitals-monitor/sessions` (normally `~/.local/state/vitals-monitor/sessions`).
 
 ```bash
 vitals-monitor --control record-start

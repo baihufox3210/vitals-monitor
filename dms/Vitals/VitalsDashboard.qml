@@ -9,11 +9,12 @@ import qs.Modules.Plugins
 DashTabComponent {
     id: root
 
-    readonly property var sections: ["Vitals", "位置", "資料來源", "自訂樣式", "黑名單"]
+    readonly property var sections: ["指標", "外觀", "遊戲", "資料來源", "錄製"]
     property int page: 0
     property var collapsedMetrics: ({})
     readonly property int dragFrom: page === 0 ? (pageLoader?.item?.dragFrom ?? -1) : -1
     readonly property int dropSlot: page === 0 ? (pageLoader?.item?.dropSlot ?? -1) : -1
+    readonly property bool editing: page !== 4 || session.dirty || session.preview || session.failed
     readonly property alias session: hudSession
     implicitHeight: 520
     focusTarget: session.draft ? navigation.itemAt(page) : (session.failed ? retryButton : null)
@@ -87,7 +88,7 @@ DashTabComponent {
 
             Rectangle {
                 objectName: "tabSelection"
-                readonly property Item selectedTab: navigation.itemAt(root.page)
+                readonly property Item selectedTab: root.page < navigation.count ? navigation.itemAt(root.page) : null
                 x: tabs.x + (selectedTab?.x ?? 0)
                 y: tabs.y
                 width: selectedTab?.width ?? 0
@@ -220,7 +221,7 @@ DashTabComponent {
                     width: scroller.width
                     active: scroller.visible
                     enabled: !root.session.busy
-                    sourceComponent: [metricsPage, placementPage, sourcesPage, stylePage, blacklistPage][root.page]
+                    sourceComponent: [metricsPage, appearancePage, gamesPage, sourcesPage, recordingPage][root.page]
                     onLoaded: scroller.contentY = 0
                 }
             }
@@ -228,7 +229,7 @@ DashTabComponent {
 
         ColumnLayout {
             Layout.fillWidth: true
-            visible: !!root.session.draft
+            visible: !!root.session.draft && root.editing
             enabled: root.dragFrom < 0
             spacing: 6
 
@@ -237,21 +238,22 @@ DashTabComponent {
                 implicitHeight: 1
                 color: root.ruleColor
             }
-            HudControls.Label {
-                Layout.fillWidth: true
-                visible: root.session.busy || root.session.failed
-                text: root.session.busy ? "處理中…" : root.session.message
-                color: root.session.failed ? Theme.error : Theme.surfaceVariantText
-                wrapMode: Text.Wrap
-                maximumLineCount: 3
-                elide: Text.ElideRight
-            }
             RowLayout {
-                Layout.alignment: Qt.AlignRight
+                Layout.fillWidth: true
                 spacing: 6
+                HudControls.Label {
+                    objectName: "footerStatus"
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 2
+                    text: root.session.busy ? "處理中…" : root.session.failed ? root.session.message : root.session.preview ? "預覽中" : root.session.dirty ? "有未套用的變更" : ""
+                    color: root.session.failed ? Theme.error : Theme.surfaceVariantText
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
+                    elide: Text.ElideRight
+                }
                 HudControls.Action {
                     visible: root.session.dirty && root.session.failed
-                    text: "捨棄變更並重新載入"
+                    text: "捨棄變更"
                     enabled: !root.session.busy
                     onClicked: root.session.run("read")
                 }
@@ -291,31 +293,28 @@ DashTabComponent {
         }
     }
     Component {
-        id: placementPage
-        PlacementPage {
+        id: appearancePage
+        AppearancePage {
             session: root.session
-            railWidth: root.railWidth
+            viewport: scroller
+        }
+    }
+    Component {
+        id: gamesPage
+        GamesPage {
+            session: root.session
         }
     }
     Component {
         id: sourcesPage
         SourcesPage {
             session: root.session
-            railWidth: root.railWidth
         }
     }
     Component {
-        id: stylePage
-        StylePage {
+        id: recordingPage
+        RecordingPage {
             session: root.session
-            viewport: scroller
-        }
-    }
-    Component {
-        id: blacklistPage
-        BlacklistPage {
-            session: root.session
-            viewport: scroller
         }
     }
 }

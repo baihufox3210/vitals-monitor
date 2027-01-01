@@ -291,7 +291,10 @@ impl Status {
         let (level, text) = match (p.detection, p.pid) {
             (Detection::Found, Some(pid)) => (
                 Level::Ok,
-                format!("{} · PID {pid}", p.name.as_deref().unwrap_or("（未知名稱）")),
+                format!(
+                    "{} · PID {pid}",
+                    p.name.as_deref().unwrap_or("（未知名稱）")
+                ),
             ),
             (Detection::Inactive, _) => (
                 Level::Info,
@@ -299,7 +302,7 @@ impl Status {
             ),
             _ if p.mode == "auto" => (
                 Level::Warn,
-                "找不到遊戲程序。自動偵測只認 Wine/Proton 或 Steam 啟動的程序；請確認遊戲已啟動，並檢查黑名單。".into(),
+                "找不到遊戲程序。請確認遊戲已啟動，且沒有被排除。".into(),
             ),
             _ => (
                 Level::Warn,

@@ -12,10 +12,9 @@ QtObject {
         font.pixelSize: 13 * Theme.fontScale
     }
     component Surface: Rectangle {
-        property bool flat: false
         radius: 12
-        color: flat ? "transparent" : Theme.withAlpha(Theme.surfaceText, 0.045)
-        border.width: flat ? 0 : 1
+        color: Theme.withAlpha(Theme.surfaceText, 0.045)
+        border.width: 1
         border.color: Theme.withAlpha(Theme.surfaceText, 0.08)
     }
     component Action: Controls.Button {
@@ -47,17 +46,79 @@ QtObject {
             }
         }
     }
-    component Card: Surface {
-        default property alias body: cardBody.data
+    component ConfirmAction: Action {
+        id: confirm
+        required property string title
+        property bool armed: false
+        signal confirmed
+        text: armed ? "確定？" : title
+        emphasis: armed ? 1 : 0
+        onClicked: {
+            if (armed)
+                confirmed();
+            armed = !armed;
+        }
+        onActiveFocusChanged: if (!activeFocus)
+            armed = false
+        Timer {
+            interval: 3000
+            running: confirm.armed
+            onTriggered: confirm.armed = false
+        }
+    }
+    component Chevron: Shape {
+        width: 10
+        height: 10
+        ShapePath {
+            strokeWidth: 1.4
+            strokeColor: Theme.surfaceVariantText
+            fillColor: "transparent"
+            capStyle: ShapePath.RoundCap
+            joinStyle: ShapePath.RoundJoin
+            startX: 2
+            startY: 4
+            PathLine {
+                x: 5
+                y: 7
+            }
+            PathLine {
+                x: 8
+                y: 4
+            }
+        }
+        Behavior on rotation {
+            NumberAnimation {
+                duration: 180
+                easing.type: Easing.OutCubic
+            }
+        }
+    }
+    component Section: ColumnLayout {
+        id: section
+        property string title: ""
+        default property alias body: sectionBody.data
         Layout.fillWidth: true
-        implicitHeight: cardBody.implicitHeight + 12
-        ColumnLayout {
-            id: cardBody
-            anchors.fill: parent
-            anchors.margins: 6
-            anchors.leftMargin: 0
-            anchors.rightMargin: 0
-            spacing: 6
+        spacing: 6
+        Label {
+            visible: section.title !== ""
+            Layout.leftMargin: 2
+            text: section.title
+            muted: true
+            font.pixelSize: 12 * Theme.fontScale
+            font.weight: Font.DemiBold
+        }
+        Surface {
+            Layout.fillWidth: true
+            implicitHeight: sectionBody.implicitHeight
+            ColumnLayout {
+                id: sectionBody
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                spacing: 0
+            }
         }
     }
     component GripDots: Item {
@@ -153,33 +214,107 @@ QtObject {
     }
     component SettingRow: ColumnLayout {
         id: settingLine
-        required property string title
-        property real controlWidth: 420
+        property string title: ""
+        property string hint: ""
+        property bool warning: false
+        property bool stretch: false
         default property alias control: lineControls.data
         Layout.fillWidth: true
         spacing: 0
 
+        Rule {
+            opacity: settingLine.y > 0 ? 1 : 0
+        }
         RowLayout {
             Layout.fillWidth: true
-            Layout.minimumHeight: 44
+            Layout.minimumHeight: 46
             spacing: 12
             Label {
-                Layout.fillWidth: true
-                Layout.minimumWidth: Math.min(104, implicitWidth)
+                visible: text !== "" || !settingLine.stretch
+                Layout.fillWidth: !settingLine.stretch
+                Layout.preferredWidth: settingLine.stretch ? 104 : -1
+                Layout.minimumWidth: Math.min(72, implicitWidth)
                 text: settingLine.title
                 elide: Text.ElideRight
             }
             RowLayout {
                 id: lineControls
-                Layout.fillWidth: true
-                Layout.maximumWidth: Math.min(480, settingLine.controlWidth)
-                spacing: 0
-                Item {
-                    Layout.fillWidth: true
+                Layout.fillWidth: settingLine.stretch
+                spacing: 6
+            }
+        }
+        Label {
+            Layout.fillWidth: true
+            Layout.bottomMargin: 10
+            visible: text !== ""
+            text: settingLine.hint
+            muted: !settingLine.warning
+            color: settingLine.warning ? Theme.error : Theme.surfaceVariantText
+            font.pixelSize: 12 * Theme.fontScale
+            wrapMode: Text.Wrap
+        }
+    }
+    component Select: ColumnLayout {
+        id: select
+        required property string title
+        required property var options
+        property string value: ""
+        property bool open: false
+        readonly property var current: options.find(option => option.id === value)
+        signal picked(string id)
+        Layout.fillWidth: true
+        spacing: 0
+
+        SettingRow {
+            title: select.title
+            Action {
+                id: opener
+                objectName: "selectOpener"
+                Layout.maximumWidth: 320
+                text: select.current?.label ?? ""
+                rightPadding: 30
+                expandedTint: true
+                Accessible.name: select.title + "：" + text
+                Accessible.description: select.open ? "收合選項" : "展開選項"
+                onClicked: select.open = !select.open
+                Chevron {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 11
+                    anchors.verticalCenter: parent.verticalCenter
+                    rotation: select.open ? 180 : 0
                 }
             }
         }
-        Rule {}
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.bottomMargin: 8
+            visible: select.open
+            spacing: 2
+            Repeater {
+                model: select.options
+                delegate: Action {
+                    id: option
+                    required property var modelData
+                    readonly property bool selected: modelData.id === select.value
+                    Layout.fillWidth: true
+                    pill: false
+                    text: modelData.label
+                    emphasis: selected ? 1 : 0
+                    Accessible.role: Accessible.RadioButton
+                    Accessible.checked: selected
+                    contentItem: Label {
+                        text: option.text
+                        color: option.selected ? Theme.primary : Theme.surfaceText
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                    }
+                    onClicked: {
+                        select.picked(modelData.id);
+                        select.open = false;
+                    }
+                }
+            }
+        }
     }
     component SettingSwitch: SettingRow {
         id: settingRow
@@ -266,12 +401,23 @@ QtObject {
         id: numberInput
         required property var session
         required property string setting
+        property string zeroText: ""
         Layout.preferredWidth: 132
         objectName: "stepper_" + setting
         implicitHeight: 34
         padding: 2
         editable: true
         value: session.draft?.[setting] ?? from
+        textFromValue: (value, locale) => value === 0 && zeroText !== "" ? zeroText : Number(value).toLocaleString(locale, "f", 0)
+        valueFromText: (text, locale) => {
+            if (zeroText !== "" && (text === zeroText || text === ""))
+                return 0;
+            try {
+                return Number.fromLocaleString(locale, text);
+            } catch (error) {
+                return value;
+            }
+        }
         background: FieldBackground {
             radius: height / 2
             focused: numberInput.activeFocus

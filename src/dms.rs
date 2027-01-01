@@ -158,7 +158,7 @@ impl Session {
                 let patch = patch(arg(0).ok_or("缺少設定資料")?)?;
                 // Validate against the file as it is now, so nothing is saved if it cannot apply.
                 let merged = Config::preview(&patch).map_err(|e| e.to_string())?;
-                if merged.target.trim().is_empty() {
+                if !merged.auto_detect && merged.target.trim().is_empty() {
                     return Err("請輸入遊戲執行檔名稱".into());
                 }
                 if patch.contains_key("css") {

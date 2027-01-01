@@ -557,6 +557,11 @@ pub fn open(app: &Application) {
     log_limit.set_increments(10., 100.);
     log_limit.set_tooltip_text(Some(LOG_LIMIT_HELP));
     let gnumon = entry(&config.gnumon);
+    let detect = check("自動偵測遊戲", config.auto_detect);
+    target.set_sensitive(!config.auto_detect);
+    let target_entry = target.clone();
+    detect.connect_toggled(move |detect| target_entry.set_sensitive(!detect.is_active()));
+    sources.append(&detect);
     field(&sources, "遊戲執行檔", &target);
     field(&sources, "NGX 影格日誌", &timing);
     field(&sources, "日誌上限 (MB)", &log_limit);
@@ -632,8 +637,8 @@ pub fn open(app: &Application) {
     });
 
     // What the widgets were last loaded or saved from. A draft is compared against it, so only
-    // settings this window's user actually edited are saved; the rest (including the blacklist and
-    // auto-detect, which this window has no controls for) are never rewritten from a stale copy.
+    // settings this window's user actually edited are saved; the rest (including the blacklist,
+    // which this window has no controls for) are never rewritten from a stale copy.
     let shown = Rc::new(RefCell::new(config.clone()));
     let read_draft = Rc::new({
         let shown = Rc::clone(&shown);
@@ -648,6 +653,7 @@ pub fn open(app: &Application) {
             hover_hide: hide.is_active(),
             overlay: enabled.is_active(),
             auto_show: auto.is_active(),
+            auto_detect: detect.is_active(),
             css: buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), true)
                 .to_string(),

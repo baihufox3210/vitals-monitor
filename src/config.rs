@@ -236,7 +236,7 @@ impl Config {
             hover_hide: true,
             overlay: false,
             auto_show: true,
-            auto_detect: false,
+            auto_detect: true,
             css: String::new(),
             target: "Client-Win64-Shipping.exe".into(),
             timing_path: String::new(),
@@ -425,6 +425,9 @@ fn apply(disk: Option<&[u8]>, patch: &Patch) -> io::Result<(Map<String, Value>, 
     let entries = doc.iter().map(|(k, v)| (k.as_str(), v));
     let mut config =
         Config::deserialize(serde::de::value::MapDeserializer::new(entries))?.normalized();
+    if doc.contains_key("target") && !doc.contains_key("auto_detect") {
+        config.auto_detect = false; // As in `Config::parse`.
+    }
     if let Some(edits) = tile_patch {
         edits.apply(&mut config.tiles)?;
     }
@@ -609,7 +612,18 @@ impl Config {
     }
 
     pub fn parse(raw: &[u8]) -> io::Result<Self> {
-        Ok(serde_json::from_slice::<Self>(raw)?.normalized())
+        #[derive(Deserialize)]
+        struct Keys {
+            target: Option<serde::de::IgnoredAny>,
+            auto_detect: Option<serde::de::IgnoredAny>,
+        }
+        let mut config = serde_json::from_slice::<Self>(raw)?;
+        let keys: Keys = serde_json::from_slice(raw)?;
+        // Files from before automatic detection name the one game they track; keep doing that.
+        if keys.target.is_some() && keys.auto_detect.is_none() {
+            config.auto_detect = false;
+        }
+        Ok(config.normalized())
     }
 
     pub(crate) fn normalized(self) -> Self {
@@ -695,6 +709,22 @@ pub(super) mod tests {
         assert_eq!(explicit.timing_path, "");
 
         assert!(Config::parse(br#"{"width":1,"width":2}"#).is_err());
+    }
+
+    #[test]
+    fn detection_is_on_unless_an_older_file_names_its_game() {
+        let auto = |json: &str| Config::parse(json.as_bytes()).unwrap().auto_detect;
+        assert!(Config::base().auto_detect);
+        assert!(auto(r#"{"timing_path":""}"#));
+        assert!(!auto(r#"{"timing_path":"","target":"game.exe"}"#));
+        assert!(!auto(r#"{"timing_path":"","auto_detect":false}"#));
+        assert!(auto(
+            r#"{"timing_path":"","target":"game.exe","auto_detect":true}"#
+        ));
+        // Applying an unrelated change must not turn it on either.
+        let patch = json!({"width": 300}).as_object().unwrap().clone();
+        let old = br#"{"timing_path":"","target":"game.exe"}"#;
+        assert!(!apply(Some(old), &patch).unwrap().1.auto_detect);
     }
 
     use super::{Patch, apply, update_at};
