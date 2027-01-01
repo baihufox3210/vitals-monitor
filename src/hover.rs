@@ -12,7 +12,8 @@
 //!
 //! Once hidden, the body is transparent and click-through, so the pointer leaving it cannot be
 //! observed. Recovery is bounded by probing: after a short delay the transparent body accepts
-//! input again. If the pointer has focus by the end of the probe window, it is still there and the body goes back to click-through with a longer delay. Otherwise the body is shown.
+//! input again. If the pointer has focus by the end of the probe window, it is still there and the
+//! body goes back to click-through with a longer delay. Otherwise the body is shown.
 //!
 //! Probing trade-offs, all bounded by [`PROBE_DELAYS`] and [`PROBE_WINDOW`]:
 //! - While the pointer rests over the hidden body, each probe briefly moves pointer focus from the
@@ -20,8 +21,13 @@
 //! - A click in that short interval lands on the HUD instead of the window below.
 //! - If the pointer's whereabouts are unknown the body is shown, and any motion over it hides it
 //!   again. Showing is the safe failure direction.
+//!
+//! None of this works while a game confines the pointer to its window, because the compositor then
+//! withholds it from the HUD. Over X11 windows the position therefore comes from [`crate::xpointer`], and
+//! the body stays click-through all the time: no probes, and no obstacle for a confined pointer.
 
-use gtk::{Widget, Window, cairo, glib, prelude::*};
+use crate::xpointer::{Area, Seen, Watcher};
+use gtk::{Widget, Window, cairo, gdk, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -38,6 +44,11 @@ pub const PROBE_DELAYS: [Duration; 4] = [
 /// How long a probe waits for the compositor to report the pointer before showing the body.
 pub const PROBE_WINDOW: Duration = Duration::from_millis(200);
 
+/// Lets a moved or resized surface reach the compositor before asking where it is.
+const SETTLE: Duration = Duration::from_millis(100);
+/// A panel that appears or goes away moves the HUD without telling it.
+const RELOCATE: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// Hover hiding is disabled or the surface is unmapped: opaque and click-through.
@@ -48,6 +59,8 @@ pub enum Phase {
     Hidden { probes: u8 },
     /// Transparent, but the body briefly accepts input to learn whether the pointer stayed.
     Probing { probes: u8 },
+    /// The pointer is over an X11 window and its position is known: always click-through.
+    Tracked { over: bool },
 }
 
 /// What the compositor should see for a phase.
@@ -64,6 +77,7 @@ impl Phase {
             Self::Shown => (true, true),
             Self::Hidden { .. } => (false, false),
             Self::Probing { .. } => (true, false),
+            Self::Tracked { over } => (false, !over),
         };
         Surface { input, opaque }
     }
@@ -75,7 +89,7 @@ impl Phase {
                 Some(PROBE_DELAYS[usize::from(probes).min(PROBE_DELAYS.len() - 1)])
             }
             Self::Probing { .. } => Some(PROBE_WINDOW),
-            Self::Off | Self::Shown => None,
+            Self::Off | Self::Shown | Self::Tracked { .. } => None,
         }
     }
 
@@ -151,7 +165,11 @@ impl Machine {
     }
 
     /// The body was replaced, so whatever was known about the pointer no longer applies.
+    /// A position known from X11 does not depend on the body.
     pub fn reset(&mut self) -> bool {
+        if matches!(self.phase, Phase::Tracked { .. }) {
+            return false;
+        }
         self.settle(Phase::rest(self.active()))
     }
 
@@ -171,6 +189,24 @@ impl Machine {
         false
     }
 
+    /// What X11 knows about the pointer. Once it is over a Wayland surface again, the events take
+    /// over: a hidden body first asks whether the pointer is still there.
+    pub fn track(&mut self, seen: Seen) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let next = match (seen, self.phase) {
+            (Some(over), _) => {
+                self.inside = false;
+                Phase::Tracked { over }
+            }
+            (None, Phase::Tracked { over: true }) => Phase::Probing { probes: 0 },
+            (None, Phase::Tracked { over: false }) => Phase::Shown,
+            (None, phase) => phase,
+        };
+        self.settle(next)
+    }
+
     pub fn elapse(&mut self) -> bool {
         let next = match self.phase {
             // Focus never left, so there was no `enter` to wait for.
@@ -183,6 +219,30 @@ impl Machine {
 
 type Rect = (i32, i32, i32, i32);
 
+/// Larger than any output, yet safe for compositors that add it to other coordinates.
+const FAR: i32 = 1 << 16;
+
+/// The body as a part of its output. A compositor that does not keep popups on the output answers
+/// with a position beyond it, which says nothing.
+fn place(
+    output: String,
+    (width, height): (i32, i32),
+    (left, top): (i32, i32),
+    (x, y, w, h): Rect,
+) -> Option<Area> {
+    if !(0..width).contains(&left) || !(0..height).contains(&top) {
+        return None;
+    }
+    let (width, height) = (f64::from(width), f64::from(height));
+    Some(Area {
+        output,
+        left: f64::from(left + x) / width,
+        top: f64::from(top + y) / height,
+        right: f64::from(left + x + w) / width,
+        bottom: f64::from(top + y + h) / height,
+    })
+}
+
 /// GTK side of [`Machine`]: owns the probe timer and publishes input region plus opacity.
 pub struct Hover {
     window: glib::WeakRef<Window>,
@@ -194,11 +254,19 @@ pub struct Hover {
     published: Cell<Option<(Option<Rect>, bool)>>,
     timer: RefCell<Option<glib::SourceId>>,
     /// The frame-clock layout handler of the current mapping.
-    layout: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
+    layout: RefCell<Option<(gdk::FrameClock, glib::SignalHandlerId)>>,
+    /// Where the surface is on its output, once known.
+    origin: Cell<Option<(i32, i32)>>,
+    /// Runs [`Self::locate`] next.
+    locator: RefCell<Option<glib::SourceId>>,
+    /// The popup whose position is being awaited.
+    popup: RefCell<Option<gdk::Surface>>,
+    watcher: Watcher,
 }
 
 impl Hover {
     pub fn attach(window: &Window, body: &impl IsA<Widget>, enabled: bool) -> Rc<Self> {
+        let (watcher, mut reports) = Watcher::new();
         let hover = Rc::new(Self {
             window: window.downgrade(),
             body: body.as_ref().downgrade(),
@@ -207,6 +275,17 @@ impl Hover {
             published: Cell::new(None),
             timer: RefCell::default(),
             layout: RefCell::default(),
+            origin: Cell::new(None),
+            locator: RefCell::default(),
+            popup: RefCell::default(),
+            watcher,
+        });
+        let weak = Rc::downgrade(&hover);
+        glib::spawn_future_local(async move {
+            while let Ok(seen) = reports.recv().await {
+                let Some(hover) = weak.upgrade() else { return };
+                hover.update(|m| m.track(seen));
+            }
         });
         // The motion controller reports pointer focus on the surface; the body is the only input
         // region, so an `enter` or motion means the pointer is over it.
@@ -248,7 +327,11 @@ impl Hover {
                 let weak = Rc::downgrade(&hover);
                 let id = clock.connect_layout(move |_| {
                     if let Some(hover) = weak.upgrade() {
+                        let before = hover.bounds.get();
                         hover.measure();
+                        if hover.bounds.get() != before {
+                            hover.locate_in(SETTLE);
+                        }
                         hover.publish(true);
                     }
                 });
@@ -256,6 +339,7 @@ impl Hover {
             }
             hover.measure();
             hover.publish(false);
+            hover.locate_in(SETTLE);
         });
         let weak = Rc::downgrade(&hover);
         window.connect_unmap(move |_| {
@@ -263,6 +347,7 @@ impl Hover {
                 hover.disconnect_layout();
                 hover.update(|m| m.set_mapped(false));
                 hover.published.set(None);
+                hover.forget_place();
             }
         });
         hover
@@ -293,11 +378,118 @@ impl Hover {
     }
 
     pub fn set_enabled(self: &Rc<Self>, enabled: bool) {
+        let before = self.machine.get().active();
         self.update(|m| m.set_enabled(enabled));
+        let active = self.machine.get().active();
+        if active && !before {
+            self.locate_in(SETTLE);
+        } else if !active {
+            self.forget_place();
+        }
     }
 
+    /// The body was rebuilt and may have moved to another corner.
     pub fn reset(self: &Rc<Self>) {
         self.update(Machine::reset);
+        self.locate_in(SETTLE);
+    }
+
+    fn forget_place(&self) {
+        if let Some(source) = self.locator.borrow_mut().take() {
+            source.remove();
+        }
+        self.close_popup();
+        self.origin.set(None);
+        self.watcher.watch(None);
+    }
+
+    fn close_popup(&self) {
+        let popup = self.popup.borrow_mut().take();
+        if let Some(popup) = popup {
+            popup.destroy();
+            // GDK drops the reference it gave out on creation itself when destroying a surface.
+            std::mem::forget(popup);
+        }
+    }
+
+    fn locate_in(self: &Rc<Self>, delay: Duration) {
+        if !self.machine.get().active() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_local_once(delay, move || {
+            if let Some(hover) = weak.upgrade() {
+                hover.locator.borrow_mut().take();
+                hover.locate();
+                hover.locate_in(RELOCATE);
+            }
+        });
+        if let Some(old) = self.locator.borrow_mut().replace(source) {
+            old.remove();
+        }
+    }
+
+    /// Finds out where the surface is on its output, which Wayland does not tell: panels push it
+    /// by an amount the HUD cannot know. A popup is kept on the output, though, and its position
+    /// relative to the HUD is reported. One requested far beyond the top left corner ends up in
+    /// that corner. It never gets any content, so nothing appears on the screen.
+    fn locate(self: &Rc<Self>) {
+        self.close_popup();
+        let Some(parent) = self.window.upgrade().and_then(|window| window.surface()) else {
+            return;
+        };
+        let surface = gdk::Surface::new_popup(&parent, false);
+        let Some(popup) = surface.downcast_ref::<gdk::Popup>() else {
+            return;
+        };
+        let layout = gdk::PopupLayout::new(
+            &gdk::Rectangle::new(0, 0, 1, 1),
+            gdk::Gravity::NorthWest,
+            gdk::Gravity::NorthWest,
+        );
+        layout.set_offset(-FAR, -FAR);
+        layout.set_anchor_hints(gdk::AnchorHints::SLIDE);
+        let weak = Rc::downgrade(self);
+        surface.connect_layout(move |surface, _, _| {
+            let (Some(hover), Some(popup)) = (weak.upgrade(), surface.downcast_ref::<gdk::Popup>())
+            else {
+                return;
+            };
+            hover
+                .origin
+                .set(Some((-popup.position_x(), -popup.position_y())));
+            hover.watch();
+            // Not from within its own signal handler.
+            let weak = Rc::downgrade(&hover);
+            let surface = surface.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(hover) = weak.upgrade()
+                    && hover.popup.borrow().as_ref() == Some(&surface)
+                {
+                    hover.close_popup();
+                }
+            });
+        });
+        popup.present(1, 1, &layout);
+        *self.popup.borrow_mut() = Some(surface);
+    }
+
+    /// Tells the watcher where the body is now, if that is known.
+    fn watch(&self) {
+        let area = self.machine.get().active().then(|| self.area()).flatten();
+        self.watcher.watch(area);
+    }
+
+    fn area(&self) -> Option<Area> {
+        let surface = self.window.upgrade()?.surface()?;
+        let monitor = surface.display().monitor_at_surface(&surface)?;
+        let size = monitor.geometry();
+        place(
+            monitor.connector().map(Into::into).unwrap_or_default(),
+            (size.width(), size.height()),
+            self.origin.get()?,
+            self.bounds.get()?,
+        )
     }
 
     fn update(self: &Rc<Self>, step: impl FnOnce(&mut Machine) -> bool) {
@@ -366,12 +558,13 @@ impl Drop for Hover {
         if let Some(timer) = self.timer.get_mut().take() {
             timer.remove();
         }
+        self.forget_place();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Machine, PROBE_DELAYS, PROBE_WINDOW, Phase, Surface};
+    use super::{FAR, Machine, PROBE_DELAYS, PROBE_WINDOW, Phase, Surface, place};
 
     fn mapped(enabled: bool) -> Machine {
         let mut machine = Machine::new(enabled);
@@ -386,6 +579,50 @@ mod tests {
         assert_eq!(Phase::Shown.surface(), s(true, true));
         assert_eq!(Phase::Hidden { probes: 0 }.surface(), s(false, false));
         assert_eq!(Phase::Probing { probes: 0 }.surface(), s(true, false));
+        assert_eq!(Phase::Tracked { over: false }.surface(), s(false, true));
+        assert_eq!(Phase::Tracked { over: true }.surface(), s(false, false));
+    }
+
+    #[test]
+    fn a_position_from_x11_needs_no_events_or_probes() {
+        let mut m = mapped(true);
+        assert!(m.track(Some(false)));
+        assert!(!m.phase().surface().input, "no obstacle");
+        assert!(m.track(Some(true)));
+        assert_eq!(m.phase().timer(), None);
+        assert!(!m.enter(), "late event from before the region closed");
+        assert!(!m.reset(), "a rebuild does not move the pointer");
+        assert_eq!(m.phase(), Phase::Tracked { over: true });
+        assert!(m.track(Some(false)));
+        assert!(m.phase().surface().opaque);
+    }
+
+    #[test]
+    fn events_take_over_when_the_pointer_leaves_x11() {
+        let mut m = mapped(true);
+        assert!(!m.track(None));
+        m.track(Some(false));
+        assert!(m.track(None));
+        assert_eq!(m.phase(), Phase::Shown);
+        m.enter();
+        m.track(Some(true));
+        assert!(m.track(None));
+        assert_eq!(m.phase(), Phase::Probing { probes: 0 }, "still hidden");
+        assert!(m.elapse());
+        assert_eq!(m.phase(), Phase::Shown, "nobody answered");
+        m.set_enabled(false);
+        assert!(!m.track(Some(true)));
+        assert_eq!(m.phase(), Phase::Off);
+    }
+
+    #[test]
+    fn the_body_is_placed_relative_to_its_output() {
+        let at = |origin| place("DP-1".into(), (1000, 500), origin, (0, 0, 200, 100));
+        let area = at((100, 50)).expect("on the output");
+        assert_eq!((area.left, area.top), (0.1, 0.1));
+        assert_eq!((area.right, area.bottom), (0.3, 0.3));
+        assert_eq!(at((FAR, FAR)), None, "popup was not kept on the output");
+        assert_eq!(at((-1, 0)), None);
     }
 
     #[test]
