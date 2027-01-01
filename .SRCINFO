@@ -1,0 +1,24 @@
+pkgbase = vitals-monitor-git
+	pkgdesc = Wayland game performance overlay with a settings app and DMS dashboard
+	pkgver = 0.1.1.r0.g0000000
+	pkgrel = 1
+	url = https://github.com/baihufox3210/vitals-monitor
+	install = vitals-monitor.install
+	arch = x86_64
+	license = MIT
+	license = OFL-1.1
+	makedepends = git
+	makedepends = rust
+	makedepends = pkgconf
+	depends = gtk4
+	depends = gtk4-layer-shell
+	depends = systemd
+	optdepends = nvidia-utils: NVIDIA GPU and VRAM metrics
+	optdepends = dms-shell: DMS dashboard integration
+	provides = vitals-monitor
+	conflicts = vitals-monitor
+	options = !debug
+	source = vitals-monitor::git+https://github.com/baihufox3210/vitals-monitor.git
+	sha256sums = SKIP
+
+pkgname = vitals-monitor-git
