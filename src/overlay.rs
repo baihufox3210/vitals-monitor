@@ -1,9 +1,10 @@
 use crate::{
-    config::{Config, Metric, Tile},
+    config::{Config, Metric, Style, Tile},
     frames::{self, FrameTail, Frames, Game, GameProbe},
     gnumon::{self, Gnumon},
     hover::Hover,
     profiles::ProfileStore,
+    readout::{self, Readout},
     recording::{Finalization, OutputSource, Recorder, RecordingOptions, Sample},
     status::{
         self, Detection, GnumonState, NgxState, Origin, Process, ProfileState, RecordingReport,
@@ -36,6 +37,7 @@ const SPAN: Duration = Duration::from_secs(30);
 #[derive(PartialEq)]
 struct Layout {
     tiles: Vec<Tile>,
+    style: Style,
     columns: u32,
     width: i32,
     x: i32,
@@ -49,6 +51,7 @@ impl Layout {
     fn of(config: &Config) -> Self {
         Self {
             tiles: config.tiles.clone(),
+            style: config.style,
             columns: config.columns,
             width: config.width,
             x: config.x,
@@ -99,7 +102,7 @@ impl Search {
 pub struct Overlay {
     window: Window,
     content: gtk::Box,
-    labels: HashMap<Metric, Label>,
+    readouts: HashMap<Metric, Readout>,
     graph: Option<DrawingArea>,
     frame_caption: Option<(Option<Label>, Option<Label>)>,
     frame_waiting: Option<Label>,
@@ -187,7 +190,7 @@ impl Overlay {
         let overlay = Rc::new(RefCell::new(Self {
             window,
             content,
-            labels: HashMap::new(),
+            readouts: HashMap::new(),
             graph: None,
             frame_caption: None,
             frame_waiting: None,
@@ -737,10 +740,21 @@ impl Overlay {
         while let Some(child) = self.content.first_child() {
             self.content.remove(&child);
         }
-        self.labels.clear();
+        self.readouts.clear();
         self.captured = None;
         self.graph = None;
-        self.content.set_width_request(self.config.width);
+        self.frame_caption = None;
+        self.frame_waiting = None;
+        let style = self.config.style;
+        for (other, _) in Style::ALL {
+            self.content.remove_css_class(other.class());
+        }
+        self.content.add_css_class(style.class());
+        self.content.set_width_request(if style.has_width() {
+            self.config.width
+        } else {
+            -1
+        });
         let right = self.config.corner % 2 == 1;
         let bottom = self.config.corner >= 2;
         // Anchor only the two perpendicular corner edges so the SHM surface matches the HUD size.
@@ -766,19 +780,166 @@ impl Overlay {
         } else {
             gtk::Align::Start
         });
-        let header = gtk::Box::new(Orientation::Horizontal, 0);
-        header.add_css_class("header");
-        header.append(&hud_label("●  SYSTEM MONITOR", "header-title", 0.));
-        let status = hud_label("LIVE  1s", "header-status", 1.);
-        status.set_hexpand(true);
-        header.append(&status);
-        self.content.append(&header);
+        match self.config.style {
+            Style::Bars => self.build_bars(),
+            Style::Strip => self.build_strip(),
+            Style::Standard | Style::Classic => self.build_table(),
+        }
+        self.window.set_default_size(1, 1);
+        // The new body gets its region from the next layout pass, in the same commit as its
+        // first buffer; whatever was known about the pointer belonged to the old one.
+        self.hover.reset();
+    }
+
+    fn shown_tiles(&self) -> Vec<Tile> {
+        let shown = self.config.tiles.iter().filter(|tile| tile.enabled);
+        shown.cloned().collect()
+    }
+
+    /// Frame rate and frame times on top, then one bar per row.
+    fn build_bars(&mut self) {
+        let tiles = self.shown_tiles();
+        let (lead, rest): (Vec<_>, Vec<_>) = tiles.iter().partition(|tile| leads(tile));
+        if !lead.is_empty() {
+            let panel = gtk::Box::new(Orientation::Vertical, 4);
+            panel.add_css_class("lead");
+            let numbers = gtk::Box::new(Orientation::Horizontal, 20);
+            panel.append(&numbers);
+            for tile in lead {
+                let frame = tile.metric == Metric::FrameTime;
+                if !frame || tile.wants_field("avg") {
+                    let readout = Readout::in_lead(&numbers);
+                    self.readouts.insert(tile.metric, readout);
+                }
+                if frame {
+                    self.build_graph(&panel, tile);
+                    self.build_captions(&panel, tile);
+                }
+            }
+            if let Some(last) = numbers.last_child()
+                && numbers.first_child().as_ref() != Some(&last)
+            {
+                last.set_hexpand(true);
+                last.set_halign(gtk::Align::End);
+            }
+            numbers.set_visible(numbers.first_child().is_some());
+            self.content.append(&panel);
+        }
+        for tile in rest {
+            let row = self.build_row(tile);
+            self.content.append(&row);
+        }
+        self.clear_readouts();
+    }
+
+    /// The frame rate and frame times come first here too.
+    fn build_strip(&mut self) {
+        let strip = gtk::Box::new(Orientation::Horizontal, 20);
+        let (mut tiles, rest): (Vec<_>, Vec<_>) = self.shown_tiles().into_iter().partition(leads);
+        tiles.extend(rest);
+        for tile in tiles {
+            let frame = tile.metric == Metric::FrameTime;
+            let entry = gtk::Box::new(Orientation::Horizontal, 8);
+            entry.add_css_class("metric");
+            entry.add_css_class(tile.metric.class());
+            // The frame rate and times carry their own units.
+            if !frame && tile.metric != Metric::Fps {
+                entry.append(&hud_label(tile.metric.short_title(), "metric-name", 0.));
+            }
+            if !frame || tile.wants_field("avg") {
+                let readout = Readout::in_strip(&entry);
+                self.readouts.insert(tile.metric, readout);
+            }
+            if frame && tile.wants_field("graph") {
+                let graph = chart(Rc::clone(&self.history), 18);
+                graph.set_width_request(110);
+                graph.set_valign(gtk::Align::Center);
+                entry.append(&graph);
+                self.graph = Some(graph);
+            }
+            if entry.first_child().is_some() {
+                strip.append(&entry);
+            }
+        }
+        self.content.append(&strip);
+        self.clear_readouts();
+    }
+
+    fn build_row(&mut self, tile: &Tile) -> gtk::Box {
+        let row = gtk::Box::new(Orientation::Horizontal, 0);
+        row.add_css_class("metric");
+        row.add_css_class(tile.metric.class());
+        let name = hud_label(tile.metric.short_title(), "metric-name", 0.);
+        name.set_width_request(readout::NAME);
+        row.append(&name);
+        let readout = Readout::in_row(&row, tile.metric, self.config.width);
+        self.readouts.insert(tile.metric, readout);
+        row
+    }
+
+    fn build_graph(&mut self, panel: &gtk::Box, tile: &Tile) {
+        if !tile.wants_field("graph") {
+            return;
+        }
+        let graph = chart(Rc::clone(&self.history), 30);
+        let stack = gtk::Overlay::new();
+        stack.set_child(Some(&graph));
+        let waiting = hud_label("等待影格資料", "frame-waiting", 0.5);
+        waiting.set_can_target(false);
+        stack.add_overlay(&waiting);
+        panel.append(&stack);
+        self.graph = Some(graph);
+        self.frame_waiting = Some(waiting);
+    }
+
+    fn build_captions(&mut self, panel: &gtk::Box, tile: &Tile) {
+        let captions = gtk::Box::new(Orientation::Horizontal, 16);
+        let scale = tile
+            .wants_field("graph")
+            .then(|| hud_label("", "frame-caption", 0.));
+        let peak = (tile.wants_field("p95") || tile.wants_field("peak")).then(|| {
+            let label = hud_label("", "frame-caption", 1.);
+            label.set_hexpand(true);
+            label
+        });
+        for label in scale.iter().chain(&peak) {
+            captions.append(label);
+        }
+        if captions.first_child().is_some() {
+            panel.append(&captions);
+            self.frame_caption = Some((scale, peak));
+        }
+    }
+
+    fn clear_readouts(&mut self) {
+        for readout in self.readouts.values_mut() {
+            readout.set("--");
+        }
+        if self.graph.is_none() {
+            self.history.borrow_mut().clear();
+        }
+    }
+
+    /// The standard and classic styles differ in the title, the typeface and the colours.
+    fn build_table(&mut self) {
+        let classic = self.config.style == Style::Classic;
+        if classic {
+            let header = gtk::Box::new(Orientation::Horizontal, 0);
+            header.add_css_class("header");
+            header.append(&hud_label("●  SYSTEM MONITOR", "header-title", 0.));
+            let status = hud_label("LIVE  1s", "header-status", 1.);
+            status.set_hexpand(true);
+            header.append(&status);
+            self.content.append(&header);
+        }
         let grid = Grid::new();
-        grid.set_column_spacing(if self.config.columns == 1 { 0 } else { 8 });
+        grid.set_column_spacing(match self.config.columns {
+            1 => 0,
+            _ if classic => 8,
+            _ => 24,
+        });
         grid.set_column_homogeneous(true);
         self.content.append(&grid);
-        self.frame_caption = None;
-        self.frame_waiting = None;
         let columns = self.config.columns as i32;
         for (i, tile) in (0_i32..).zip(self.config.tiles.iter().filter(|tile| tile.enabled)) {
             let frame = tile.metric == Metric::FrameTime;
@@ -815,7 +976,12 @@ impl Overlay {
             if !frame || tile.wants_field("avg") {
                 value.set_hexpand(true);
                 row.append(&value);
-                self.labels.insert(tile.metric, value);
+                let readout = if classic {
+                    Readout::plain(value)
+                } else {
+                    Readout::rich(value)
+                };
+                self.readouts.insert(tile.metric, readout);
             }
             if frame {
                 let show_graph = tile.wants_field("graph");
@@ -826,7 +992,7 @@ impl Overlay {
                 panel.append(&row);
                 if show_graph {
                     let frame_overlay = gtk::Overlay::new();
-                    let graph = chart(Rc::clone(&self.history));
+                    let graph = chart(Rc::clone(&self.history), 35);
                     frame_overlay.set_child(Some(&graph));
                     let waiting = hud_label("WAITING FOR FRAME DATA", "frame-waiting", 0.5);
                     frame_overlay.add_overlay(&waiting);
@@ -864,10 +1030,6 @@ impl Overlay {
                 grid.attach(&row, i % columns, i / columns, 1, 1);
             }
         }
-        self.window.set_default_size(1, 1);
-        // The new body gets its region from the next layout pass, in the same commit as its
-        // first buffer; whatever was known about the pointer belonged to the old one.
-        self.hover.reset();
     }
 
     fn sample(&mut self) {
@@ -882,7 +1044,7 @@ impl Overlay {
             None
         };
         let output_tile = shown
-            && self.labels.contains_key(&Metric::Fps)
+            && self.readouts.contains_key(&Metric::Fps)
             && self.config.wants_field(Metric::Fps, "output");
         let capture = if output_tile || recording {
             self.gnumon.sample(Path::new(&self.config.gnumon), self.pid)
@@ -900,8 +1062,12 @@ impl Overlay {
         // Readings requested by an earlier tick; they share this tick's redraw.
         let now = Instant::now();
         for (metric, value) in self.system.poll(now).into_iter().flatten() {
-            if let Some(label) = self.labels.get(&metric) {
-                set(label, &value);
+            if let Some(readout) = self.readouts.get_mut(&metric) {
+                if self.config.style == Style::Strip {
+                    readout.set(&readout::brief(metric, &value));
+                } else {
+                    readout.set(&value);
+                }
             }
         }
         if self
@@ -929,8 +1095,9 @@ impl Overlay {
     }
 
     fn update_tiles(&mut self, wants_frames: bool, frames: Option<Frames>, capture: Option<f64>) {
+        let table = self.config.style.has_columns();
         if wants_frames {
-            if let Some(label) = self.labels.get(&Metric::Fps) {
+            if let Some(readout) = self.readouts.get_mut(&Metric::Fps) {
                 let want_native = self.config.wants_field(Metric::Fps, "native");
                 let want_output = self.config.wants_field(Metric::Fps, "output");
                 let left = frames
@@ -940,13 +1107,21 @@ impl Overlay {
                     .or_else(|| frames.and_then(|f| f.generated))
                     .map(|v| format!("{v:.0}"))
                     .unwrap_or_else(|| "--".into());
+                // Large numbers and the strip have no name in front of them.
+                let unit = match self.config.style {
+                    Style::Bars | Style::Strip => " FPS",
+                    _ => "",
+                };
                 let text = match (want_native, want_output) {
+                    (true, true) if !table => format!("{left}{unit}  輸出 {right}"),
+                    (true, false) if !table => format!("{left}{unit}"),
+                    (false, true) if !table => format!("輸出 {right}"),
                     (true, true) => format!("{left} / {right}"),
                     (true, false) => left,
                     (false, true) => right,
                     (false, false) => "--".into(),
                 };
-                set(label, &text);
+                readout.set(&text);
                 self.origin = status::Frames {
                     shown: true,
                     native: (want_native && frames.is_some()).then_some(Origin::Ngx),
@@ -962,7 +1137,7 @@ impl Overlay {
                 };
                 if self.captured != Some(capture.is_some()) {
                     self.captured = Some(capture.is_some());
-                    label.set_tooltip_text(Some(if capture.is_some() {
+                    readout.label().set_tooltip_text(Some(if capture.is_some() {
                         "Native (NGX) / GNUMON captured FPS"
                     } else {
                         "Native / estimated output from logged generated frames"
@@ -971,7 +1146,7 @@ impl Overlay {
             } else {
                 self.origin = status::Frames::default();
             }
-            if let Some(label) = self.labels.get(&Metric::FrameStats) {
+            if let Some(readout) = self.readouts.get_mut(&Metric::FrameStats) {
                 let want_p50 = self.config.wants_field(Metric::FrameStats, "p50");
                 let want_p95 = self.config.wants_field(Metric::FrameStats, "p95");
                 let want_low = self.config.wants_field(Metric::FrameStats, "low");
@@ -1004,9 +1179,9 @@ impl Overlay {
                         }
                     },
                 );
-                set(label, &text);
+                readout.set(&text);
             }
-            if let Some(label) = self.labels.get(&Metric::Dlss) {
+            if let Some(readout) = self.readouts.get_mut(&Metric::Dlss) {
                 let want_sr = self.config.wants_field(Metric::Dlss, "sr");
                 let want_fg = self.config.wants_field(Metric::Dlss, "fg");
                 let want_res = self.config.wants_field(Metric::Dlss, "res");
@@ -1041,20 +1216,24 @@ impl Overlay {
                         }
                     },
                 );
-                set(label, &text);
+                readout.set(&text);
             }
             if self.config.wants(Metric::FrameTime) {
-                if let Some(label) = self.labels.get(&Metric::FrameTime) {
+                if let Some(readout) = self.readouts.get_mut(&Metric::FrameTime) {
                     let value = frames
                         .map(|f| format!("{:.2} ms", f.average_ms))
                         .unwrap_or_else(|| "--".into());
-                    set(label, &value);
+                    readout.set(&value);
                 }
                 let updated = if self.graph.is_some() {
                     let mut history = self.history.borrow_mut();
                     let updated = advance(&mut history, frames, Instant::now());
                     if let Some((Some(scale), _)) = &self.frame_caption {
-                        set(scale, &format!("30s   0–{:.0} ms", chart_scale(&history)));
+                        let span = if table { "30s" } else { "30 秒" };
+                        set(
+                            scale,
+                            &format!("{span}   0–{:.0} ms", chart_scale(&history)),
+                        );
                     }
                     updated
                 } else {
@@ -1069,11 +1248,12 @@ impl Overlay {
                     let want_peak = self.config.wants_field(Metric::FrameTime, "peak");
                     let p95 = frames.and_then(|f| f.p95_ms);
                     let high = frames.and_then(|f| f.peak_ms);
+                    let most = if table { "PEAK" } else { "最高" };
                     let caption = match (want_p95, want_peak, p95, high) {
-                        (true, true, Some(p), Some(h)) => format!("P95 {p:.1}  PEAK {h:.1} ms"),
-                        (_, true, _, Some(h)) => format!("PEAK  {h:.2} ms"),
+                        (true, true, Some(p), Some(h)) => format!("P95 {p:.1}  {most} {h:.1} ms"),
+                        (_, true, _, Some(h)) => format!("{most}  {h:.2} ms"),
                         (true, _, Some(p), _) => format!("P95  {p:.2} ms"),
-                        (_, true, _, _) => "PEAK  --".into(),
+                        (_, true, _, _) => format!("{most}  --"),
                         (true, _, _, _) => "P95  --".into(),
                         _ => String::new(),
                     };
@@ -1087,6 +1267,11 @@ impl Overlay {
             self.origin = status::Frames::default();
         }
     }
+}
+
+/// What the bars and the strip show before everything else.
+fn leads(tile: &Tile) -> bool {
+    matches!(tile.metric, Metric::Fps | Metric::FrameTime)
 }
 
 fn wants_frames(config: &Config) -> bool {
@@ -1185,9 +1370,9 @@ fn set(label: &Label, value: &str) {
     }
 }
 
-fn chart(history: History) -> DrawingArea {
+fn chart(history: History, height: i32) -> DrawingArea {
     let graph = DrawingArea::new();
-    graph.set_height_request(35);
+    graph.set_height_request(height);
     graph.add_css_class("chart");
     graph.add_css_class("frame-grid");
     graph.set_tooltip_text(Some(
@@ -1242,7 +1427,12 @@ mod tests {
         Layout, Points, SPAN, advance, chart_scale, hover_allowed, recording_sample,
         resolve_profile,
     };
-    use crate::{config::Config, frames::Frames, profiles::ProfileStore, recording::OutputSource};
+    use crate::{
+        config::{Config, Style},
+        frames::Frames,
+        profiles::ProfileStore,
+        recording::OutputSource,
+    };
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1264,6 +1454,7 @@ mod tests {
         assert!(!same(|c| c.x += 1));
         assert!(!same(|c| c.width += 1));
         assert!(!same(|c| c.columns = 2));
+        assert!(!same(|c| c.style = Style::Strip));
         assert!(!same(|c| c.css = ".hud { padding: 0; }".into()));
     }
 

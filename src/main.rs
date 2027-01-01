@@ -5,6 +5,7 @@ mod gnumon;
 mod hover;
 mod overlay;
 mod profiles;
+mod readout;
 mod recording;
 mod service;
 mod settings;

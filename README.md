@@ -23,6 +23,7 @@
 
 - Monitor FPS, frame time, GPU, CPU, memory, disk and network activity.
 - Configure metrics, placement, games, sources and CSS in the settings app or the DMS dashboard. Both offer the same settings.
+- Pick one of four HUD styles, from a full table to a single line.
 - Preview changes before applying them; reorder metrics by dragging their handles.
 
 Frame metrics depend on available NGX logs or GNUMON capture data. The Games page shows the tracked process, and the Sources page shows where frame data comes from and any problem with it.
@@ -131,6 +132,17 @@ The HUD normally runs as the `vitals-monitor-overlay.service` user unit, which n
 ## Configuration
 
 Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.config/vitals-monitor/settings.json`). Use the settings app or the DMS dashboard to choose the target process, data sources and metrics. The default NGX log search targets Wuthering Waves; other games may require a custom source.
+
+Choose the HUD's style on the Appearance page (`style` in the settings file):
+
+| Style | `style` | What it shows |
+| --- | --- | --- |
+| 標準 | `standard` | A table with the frame times below. The default |
+| 橫條 | `bars` | Frame rate and graph on top, then a usage bar per metric |
+| 單行 | `strip` | One line with the essentials: loads, temperatures and memory in use, without clocks, power or frame-time percentiles. Its width follows its content |
+| 經典 | `classic` | The same table with the title, colours and font of 0.5 and earlier |
+
+Metric order, metric fields and custom CSS apply to every style, and a game profile remembers its own. 橫條 and 單行 always put the frame rate and frame times first. The number of columns applies to 標準 and 經典.
 
 The module that writes the NGX log appends to it forever, about 40 MB per hour of play. Set a log limit in Sources (`timing_log_limit_mb`, at least 10) to have the HUD service cut a larger log down to its last 10 MB or so after the game. Older entries are lost. The default of 0 never changes the file. The log is only trimmed while no program has it open, and only if it is a frame timing log.
 

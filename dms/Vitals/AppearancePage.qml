@@ -9,10 +9,43 @@ ColumnLayout {
     id: page
     required property var session
     required property Flickable viewport
+    readonly property string look: session.draft?.style ?? "standard"
+    readonly property var styles: [
+        {
+            id: "standard",
+            label: "標準"
+        },
+        {
+            id: "bars",
+            label: "橫條"
+        },
+        {
+            id: "strip",
+            label: "單行"
+        },
+        {
+            id: "classic",
+            label: "經典"
+        }
+    ]
     spacing: 16
 
     HudControls.Section {
         title: "版面"
+        HudControls.SettingRow {
+            title: "風格"
+            Repeater {
+                model: page.styles
+                delegate: HudControls.Action {
+                    required property var modelData
+                    implicitHeight: 30
+                    text: modelData.label
+                    emphasis: page.look === modelData.id ? 1 : 0
+                    Accessible.name: "風格：" + text
+                    onClicked: page.session.patch("style", modelData.id)
+                }
+            }
+        }
         HudControls.SettingRow {
             title: "對齊角落"
             Repeater {
@@ -30,6 +63,7 @@ ColumnLayout {
         }
         HudControls.SettingRow {
             title: "欄數"
+            visible: page.look === "standard" || page.look === "classic"
             HudControls.NumberInput {
                 session: page.session
                 setting: "columns"
@@ -40,6 +74,7 @@ ColumnLayout {
         }
         HudControls.SettingRow {
             title: "寬度"
+            visible: page.look !== "strip"
             HudControls.NumberInput {
                 session: page.session
                 setting: "width"

@@ -1,6 +1,6 @@
 //! Standalone per-game profiles.
 //!
-//! A profile stores the HUD layout slice of [`Config`] (tiles, position, width, columns, hover,
+//! A profile stores the HUD layout slice of [`Config`] (tiles, style, position, width, columns, hover,
 //! NGX/GNUMON paths) plus the keys used to match it to a running game. Process detection
 //! (`target`, `auto_detect`, `blacklist`), global enable flags (`overlay`, `auto_show`) and `css`
 //! are never stored or overridden.
@@ -14,7 +14,7 @@
 //! Matching: a nonzero Steam App ID match wins over an executable basename match
 //! (case-insensitive). Both keys are unique across the store, so matching is deterministic.
 
-use crate::config::{self, Config, MAX_FILE_BYTES, Tile};
+use crate::config::{self, Config, MAX_FILE_BYTES, Style, Tile};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -73,6 +73,9 @@ pub type Result<T> = std::result::Result<T, ProfileError>;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileSettings {
     pub tiles: Vec<Tile>,
+    /// Absent in profiles saved before there were styles; those follow the global one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<Style>,
     pub columns: u32,
     pub width: i32,
     pub x: i32,
@@ -88,6 +91,7 @@ impl ProfileSettings {
     pub fn from_config(config: &Config) -> Self {
         Self {
             tiles: config.tiles.clone(),
+            style: Some(config.style),
             columns: config.columns,
             width: config.width,
             x: config.x,
@@ -181,6 +185,7 @@ impl Profile {
         let mut c = base.clone();
         let s = &self.settings;
         c.tiles = s.tiles.clone();
+        c.style = s.style.unwrap_or(base.style);
         c.columns = s.columns;
         c.width = s.width;
         c.x = s.x;
@@ -685,6 +690,7 @@ mod tests {
 
     fn cfg() -> Config {
         let mut c = Config {
+            style: Style::Bars,
             columns: 2,
             width: 520,
             x: 40,
@@ -730,6 +736,10 @@ mod tests {
             (out.columns, out.width, out.x, out.y, out.corner),
             (2, 520, 40, 60, 2)
         );
+        assert_eq!(out.style, Style::Bars);
+        let mut older = p.clone();
+        older.settings.style = None;
+        assert_eq!(older.apply_to(&base).style, base.style);
         assert!(!out.hover_hide);
         assert_eq!(out.timing_path, "/games/a/frame_timing.txt");
         assert_eq!(out.gnumon, "/opt/gnumon-cli");

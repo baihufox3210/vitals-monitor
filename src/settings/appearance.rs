@@ -4,7 +4,10 @@ use super::{
     session::{Session, run},
     widgets::{self, label},
 };
-use crate::service;
+use crate::{
+    config::{Config, Style},
+    service,
+};
 use gtk::{
     Box as GtkBox, Orientation, ScrolledWindow, Switch, TextView, ToggleButton,
     accessible::Property, glib, prelude::*,
@@ -16,20 +19,34 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
     let config = session.draft();
 
     let layout = widgets::section(&page, "版面");
-    widgets::row(&layout, "對齊角落", &corners(session, config.corner));
-    let number = |title: &str, value: i32, range, change: fn(&mut crate::config::Config, i32)| {
+    let look = choices(session, &Style::ALL, config.style, |config, style| {
+        config.style = style
+    });
+    widgets::row(&layout, "風格", &look);
+    let corners = [(0, "左上"), (1, "右上"), (2, "左下"), (3, "右下")];
+    let corner = choices(session, &corners, config.corner, |config, corner| {
+        config.corner = corner;
+    });
+    widgets::row(&layout, "對齊角落", &corner);
+    let number = |title: &str, value: i32, range, change: fn(&mut Config, i32)| {
         let owner = Rc::clone(session);
         let spin = widgets::number(value, range, 1, move |value| {
             owner.edit(|config| change(config, value));
         });
-        widgets::row(&layout, title, &spin);
+        widgets::row(&layout, title, &spin)
     };
-    number("欄數", config.columns as i32, (1, 3), |c, v| {
+    let columns = number("欄數", config.columns as i32, (1, 3), |c, v| {
         c.columns = v as u32;
     });
-    number("寬度", config.width, (180, 1000), |c, v| c.width = v);
+    let width = number("寬度", config.width, (180, 1000), |c, v| c.width = v);
     number("水平邊距", config.x, (0, 500), |c, v| c.x = v);
     number("垂直邊距", config.y, (0, 500), |c, v| c.y = v);
+    // Only what the chosen style uses.
+    session.watch_page(move |session| {
+        let style = session.draft().style;
+        columns.root.set_visible(style.has_columns());
+        width.root.set_visible(style.has_width());
+    });
 
     let display = widgets::section(&page, "顯示");
     let title = "僅在遊戲運行時顯示";
@@ -74,20 +91,26 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
     page
 }
 
-fn corners(session: &Rc<Session>, current: u32) -> GtkBox {
+/// One button per option, of which exactly one is pressed.
+fn choices<T: Copy + PartialEq + 'static>(
+    session: &Rc<Session>,
+    options: &[(T, &str)],
+    current: T,
+    change: fn(&mut Config, T),
+) -> GtkBox {
     let choices = GtkBox::new(Orientation::Horizontal, 0);
     choices.add_css_class("linked");
     choices.set_valign(gtk::Align::Center);
     let mut first = None::<ToggleButton>;
-    for (corner, name) in (0..).zip(["左上", "右上", "左下", "右下"]) {
+    for &(value, name) in options {
         let choice = ToggleButton::with_label(name);
         choice.add_css_class("choice");
         choice.set_group(first.as_ref());
-        choice.set_active(corner == current);
+        choice.set_active(value == current);
         let owner = Rc::clone(session);
         choice.connect_toggled(move |choice| {
             if choice.is_active() {
-                owner.edit(|config| config.corner = corner);
+                owner.edit(|config| change(config, value));
             }
         });
         choices.append(&choice);

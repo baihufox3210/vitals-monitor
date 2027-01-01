@@ -1,4 +1,56 @@
+window.hud-surface {
+  background: transparent;
+}
+
+/* Standard, bars and strip */
+
 .hud {
+  font-family: "Adwaita Sans", "Inter", sans-serif;
+  font-feature-settings: "tnum";
+  font-size: 14px;
+  color: #ffffff;
+  background: rgba(18, 18, 18, 0.68);
+  border-radius: 6px;
+  padding: 10px 14px;
+  text-shadow: none;
+  box-shadow: none;
+}
+
+.hud .metric { min-height: 24px; }
+
+.hud .metric-name { color: rgba(255, 255, 255, 0.65); }
+
+.hud .metric-value,
+.hud .frame-value { font-weight: 500; }
+
+.hud .frame-caption,
+.hud .frame-waiting {
+  color: rgba(255, 255, 255, 0.65);
+  font-size: 12px;
+}
+
+.hud .chart { color: #7ddcae; }
+
+.hud .frame-title { color: rgba(255, 255, 255, 0.65); }
+
+.hud .frame-history {
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+
+.hud .lead { margin-bottom: 6px; }
+
+.hud .lead .metric-value {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.hud.strip { padding: 4px 14px; }
+
+/* Classic */
+
+.hud.classic {
   font-family: "DejaVu Sans Mono";
   font-size: 13px;
   color: #e8edf5;
@@ -6,107 +58,104 @@
   box-shadow: none;
 }
 
-window.hud-surface {
-  background: transparent;
-}
-
-.hud {
+.hud.classic {
   background: rgba(12, 17, 25, 0.7);
   border: 1px solid #344052;
   border-radius: 10px;
   padding: 12px 16px;
 }
 
-.hud .header {
+.hud.classic .header {
   border-bottom: 1px solid #344052;
   padding-bottom: 8px;
   margin-bottom: 8px;
 }
 
-.hud .header-title {
+.hud.classic .header-title {
   color: #62dda6;
   font-weight: bold;
   font-size: 12px;
 }
 
-.hud .header-status {
+.hud.classic .header-status {
   color: #91a1b4;
   font-size: 11px;
 }
 
-.hud .metric {
+.hud.classic .metric {
   min-height: 24px;
 }
 
-.hud .metric-name {
+.hud.classic .metric-name {
   font-weight: bold;
   min-width: 78px;
 }
 
-.hud .metric-value {
+.hud.classic .metric-value {
   color: #f1f5fa;
   font-weight: bold;
   font-size: 12px;
 }
 
-.hud .gpu         { color: #62dda6; }
-.hud .vram        { color: #c69af4; }
-.hud .cpu         { color: #76b8ff; }
-.hud .ram         { color: #ffbe78; }
-.hud .game        { color: #f687b3; }
-.hud .disk        { color: #81e6d9; }
-.hud .net         { color: #9ae6b4; }
-.hud .frame-stats { color: #fbd38d; }
-.hud .dlss        { color: #63b3ed; }
+.hud.classic .gpu         { color: #62dda6; }
+.hud.classic .vram        { color: #c69af4; }
+.hud.classic .cpu         { color: #76b8ff; }
+.hud.classic .ram         { color: #ffbe78; }
+.hud.classic .game        { color: #f687b3; }
+.hud.classic .disk        { color: #81e6d9; }
+.hud.classic .net         { color: #9ae6b4; }
+.hud.classic .frame-stats { color: #fbd38d; }
+.hud.classic .dlss        { color: #63b3ed; }
 
-.hud .frame-history {
+.hud.classic .frame-history {
   border-top: 1px solid #344052;
   margin-top: 8px;
   padding-top: 10px;
 }
 
-.hud .frame-title {
+.hud.classic .frame-title {
   color: #91a1b4;
   font-size: 11px;
   font-weight: bold;
 }
 
-.hud .frame-value {
+.hud.classic .frame-value {
   color: #62dda6;
   font-size: 14px;
   font-weight: bold;
 }
 
-.hud .frame-grid {
+.hud.classic .frame-grid {
   border: 1px solid rgba(98, 221, 166, 0.14);
   background-image:
     repeating-linear-gradient(0deg, transparent, transparent 16px, rgba(98, 221, 166, 0.08) 16px, rgba(98, 221, 166, 0.08) 17px),
     repeating-linear-gradient(90deg, transparent, transparent 39px, rgba(98, 221, 166, 0.06) 39px, rgba(98, 221, 166, 0.06) 40px);
 }
 
-.hud .frame-wave {
+.hud.classic .frame-wave {
   color: #62dda6;
   background-color: transparent;
 }
 
-.hud .frame-average {
+.hud.classic .frame-average {
   color: rgba(98, 221, 166, 0.32);
   background-color: transparent;
 }
 
-.hud .frame-caption, .frame-waiting {
+.hud.classic .frame-caption,
+.hud.classic .frame-waiting {
   color: #91a1b4;
   font-size: 10px;
 }
 
-.hud .chart { color: #62dda6; }
-.hud .frame-value { font-size: 14px; }
-.hud .metric.gpu,
-.hud .metric.vram,
-.hud .metric.cpu,
-.hud .metric.ram,
-.hud .metric.game,
-.hud .metric.disk,
-.hud .metric.net,
-.hud .metric.frame-stats,
-.hud .metric.dlss { color: #e8edf5; }
+.hud.classic .chart { color: #62dda6; }
+.hud.classic .frame-value { font-size: 14px; }
+.hud.classic .metric.gpu,
+.hud.classic .metric.vram,
+.hud.classic .metric.cpu,
+.hud.classic .metric.ram,
+.hud.classic .metric.game,
+.hud.classic .metric.disk,
+.hud.classic .metric.net,
+.hud.classic .metric.frame-stats,
+.hud.classic .metric.dlss { color: #e8edf5; }

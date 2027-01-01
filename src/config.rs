@@ -58,6 +58,18 @@ impl Metric {
             Self::FrameTime => "Frame time",
         }
     }
+    /// The name in the bars and strip styles.
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Self::GameProc => "遊戲",
+            Self::Disk => "磁碟",
+            Self::Network => "網路",
+            Self::FrameStats => "穩定度",
+            Self::Dlss => "DLSS",
+            Self::FrameTime => "影格",
+            _ => self.title(),
+        }
+    }
     pub fn class(self) -> &'static str {
         match self {
             Self::Gpu => "gpu",
@@ -173,6 +185,62 @@ impl Tile {
     }
 }
 
+/// The HUD's built-in looks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Style {
+    /// The classic table in neutral colours and a proportional font.
+    #[default]
+    Standard,
+    /// Loads as bars, under the frame rate.
+    Bars,
+    /// One line with the essentials.
+    Strip,
+    /// The look up to 0.5: a title, coloured names and a fixed-width font.
+    Classic,
+}
+
+impl Style {
+    pub const ALL: [(Self, &str); 4] = [
+        (Self::Standard, "標準"),
+        (Self::Bars, "橫條"),
+        (Self::Strip, "單行"),
+        (Self::Classic, "經典"),
+    ];
+
+    /// Also its name in settings files.
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Bars => "bars",
+            Self::Strip => "strip",
+            Self::Classic => "classic",
+        }
+    }
+
+    /// Whether the width setting applies; a strip is as long as what it shows.
+    pub fn has_width(self) -> bool {
+        self != Self::Strip
+    }
+
+    /// Whether tiles can be placed side by side.
+    pub fn has_columns(self) -> bool {
+        matches!(self, Self::Standard | Self::Classic)
+    }
+}
+
+impl<'de> Deserialize<'de> for Style {
+    /// A style from a newer version must not make the whole file unreadable.
+    fn deserialize<D: serde::Deserializer<'de>>(source: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(source)?;
+        Ok(Self::ALL
+            .into_iter()
+            .map(|(style, _)| style)
+            .find(|style| style.class() == name)
+            .unwrap_or_default())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlacklistEntry {
     pub name: String,
@@ -189,6 +257,7 @@ pub const LOG_LIMIT_MAX: u32 = 10_000;
 #[serde(default = "Config::base")]
 pub struct Config {
     pub tiles: Vec<Tile>,
+    pub style: Style,
     pub columns: u32,
     pub width: i32,
     pub x: i32,
@@ -228,6 +297,7 @@ impl Config {
                 .into_iter()
                 .map(|metric| Tile::default_for(metric, true))
                 .collect(),
+            style: Style::default(),
             columns: 1,
             width: 440,
             x: 16,
@@ -677,7 +747,7 @@ impl Config {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{Config, Metric};
+    use super::{Config, Metric, Style};
     use std::cell::Cell;
 
     thread_local! {
@@ -725,6 +795,25 @@ pub(super) mod tests {
         let patch = json!({"width": 300}).as_object().unwrap().clone();
         let old = br#"{"timing_path":"","target":"game.exe"}"#;
         assert!(!apply(Some(old), &patch).unwrap().1.auto_detect);
+    }
+
+    #[test]
+    fn styles_are_saved_by_name_and_unknown_ones_fall_back() {
+        for (style, _) in Style::ALL {
+            let json = json!({"timing_path": "", "style": style.class()}).to_string();
+            let config = Config::parse(json.as_bytes()).unwrap();
+            assert_eq!(config.style, style);
+            assert_eq!(
+                serde_json::to_value(config.style).unwrap(),
+                json!(style.class())
+            );
+        }
+        let style = |json: &str| Config::parse(json.as_bytes()).unwrap().style;
+        assert_eq!(style(r#"{"timing_path":""}"#), Style::Standard);
+        assert_eq!(
+            style(r#"{"timing_path":"","style":"hologram"}"#),
+            Style::Standard
+        );
     }
 
     use super::{Patch, apply, update_at};
