@@ -6,7 +6,7 @@
 
 <p align="center">
   Real-time game vitals for Wayland: a layer-shell overlay for frame pacing and hardware health,<br>
-  with a native <a href="https://github.com/AvengeMedia/DankMaterialShell">DMS</a> dashboard to tune it.
+  with a settings app for any desktop and a native <a href="https://github.com/AvengeMedia/DankMaterialShell">DMS</a> dashboard.
 </p>
 
 <p align="center">
@@ -21,18 +21,18 @@
 ## Features
 
 - Monitor FPS, frame time, GPU, CPU, memory, disk and network activity.
-- Configure metrics, placement, sources and CSS in the DMS dashboard or GTK settings window.
+- Configure metrics, placement, games, sources and CSS in the settings app or the DMS dashboard. Both offer the same settings.
 - Preview changes before applying them; reorder metrics by dragging their handles.
 
 Frame metrics depend on available NGX logs or GNUMON capture data. The Games page shows the tracked process, and the Sources page shows where frame data comes from and any problem with it.
 
 ## Requirements
 
-- Linux with a Wayland compositor that supports `wlr-layer-shell` (tested on niri)
+- Linux with a Wayland compositor that supports `wlr-layer-shell`, such as niri, Hyprland, Sway or KDE Plasma (tested on niri). GNOME does not support it, so the HUD cannot be shown there
 - GTK 4 (4.14 or newer) and `gtk4-layer-shell` (installed automatically as package dependencies on Arch)
 - A current stable Rust toolchain and GTK 4 / `gtk4-layer-shell` development headers if building from source
 - NVIDIA GPU + driver for the NVML metrics (other metrics work without it)
-- DMS 2.1+ for the dashboard tab
+- DMS 2.1+ for the dashboard tab only; the settings app does not need it
 
 ## Install
 
@@ -68,7 +68,9 @@ systemctl --user daemon-reload
 systemctl --user enable vitals-monitor-overlay.service
 ```
 
-In DMS, rescan plugins and enable **Vitals Monitor** in plugin settings. The package installs the plugin to `/etc/xdg/quickshell/dms-plugins/Vitals`, a system plugin location supported by DMS 2.1.2. A Wayland graphical session is required. The Release URL becomes available after the first Release is published. The release workflow also generates a SHA-256 checksum. Depending on local pacman policy, the signing key may need to be trusted in the system package keyring.
+Open **Vitals Monitor** from the application menu, switch on the in-game panel and choose Apply. See [Settings app](#settings-app).
+
+If you use DMS, you can also rescan plugins and enable **Vitals Monitor** in plugin settings. The package installs the plugin to `/etc/xdg/quickshell/dms-plugins/Vitals`, a system plugin location supported by DMS 2.1.2. A Wayland graphical session is required. The Release URL becomes available after the first Release is published. The release workflow also generates a SHA-256 checksum. Depending on local pacman policy, the signing key may need to be trusted in the system package keyring.
 
 To update, download and install the latest package again, then reload systemd and restart the service if it is running: `systemctl --user daemon-reload && systemctl --user try-restart vitals-monitor-overlay.service`. Rescan or reload the plugin in DMS. This package does not update automatically with `pacman -Syu`. Remove it with `sudo pacman -R vitals-monitor`.
 
@@ -99,8 +101,14 @@ dms ipc call plugins enable vitalsMonitor
 dms ipc call dash open plugin_vitalsMonitor
 ```
 
-You can also run the GTK settings window directly with `cargo run --release`. Stop the overlay service first so two HUDs do not stack.
+The last three commands and the plugin directory are only needed for DMS. To add the settings app to the application menu:
 
+```bash
+install -Dm644 assets/vitals-monitor.svg ~/.local/share/icons/hicolor/scalable/apps/vitals-monitor.svg
+mkdir -p ~/.local/share/applications
+sed "s|^Exec=vitals-monitor|Exec=$HOME/.local/bin/vitals-monitor|" assets/io.github.vitalsmonitor.VitalsMonitor.desktop \
+  > ~/.local/share/applications/io.github.vitalsmonitor.VitalsMonitor.desktop
+```
 
 ### Upgrading from FrameHUD
 
@@ -113,13 +121,19 @@ rm -rf ~/.config/dms/plugins/FrameHUD
 systemctl --user daemon-reload
 ```
 
+## Settings app
+
+Run `vitals-monitor`, or open it from the application menu. It has the same five pages as the DMS dashboard and controls the same HUD, so you can use either or both. Closing the window ends an unsaved preview and leaves the HUD running. To turn the HUD off, switch off the in-game panel and choose Apply.
+
+The HUD normally runs as the `vitals-monitor-overlay.service` user unit, which needs `graphical-session.target`. Some compositors never reach that target when started directly, and some systems do not use systemd. Preview and Apply then start the HUD without the unit, and its messages go to `$XDG_RUNTIME_DIR/vitals-monitor-hud.log`. To have it at login on such a desktop, add `vitals-monitor --hud` to the compositor's own startup commands, for example `exec-once = vitals-monitor --hud` in Hyprland or `exec vitals-monitor --hud` in Sway. Everywhere else, use the start-at-login switch on the Appearance page.
+
 ## Configuration
 
-Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.config/vitals-monitor/settings.json`). Use the DMS dashboard or GTK settings window to choose the target process, data sources and metrics. The default NGX log search targets Wuthering Waves; other games may require a custom source.
+Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.config/vitals-monitor/settings.json`). Use the settings app or the DMS dashboard to choose the target process, data sources and metrics. The default NGX log search targets Wuthering Waves; other games may require a custom source.
 
 The module that writes the NGX log appends to it forever, about 40 MB per hour of play. Set a log limit in Sources (`timing_log_limit_mb`, at least 10) to have the HUD service cut a larger log down to its last 10 MB or so after the game. Older entries are lost. The default of 0 never changes the file. The log is only trimmed while no program has it open, and only if it is a frame timing log.
 
-The GTK and DMS editors merge independent changes to metrics and their fields by ID. If two windows make incompatible changes to the same position, reload the settings before retrying the reorder. Settings and profiles each have a 4 MiB limit. An oversized save leaves the existing file intact.
+The settings app and the DMS dashboard merge independent changes to metrics and their fields by ID. If two windows make incompatible changes to the same position, reload the settings before retrying the reorder. Settings and profiles each have a 4 MiB limit. An oversized save leaves the existing file intact.
 
 By default the HUD hides while your pointer is over it, including in game, and once hidden it lets clicks through to the game. For games running under Xwayland, which includes Wine and Proton by default, the HUD reads the pointer position from X11 and never takes input, so this also works while a game confines the cursor to its window. Over native Wayland windows the HUD can briefly catch pointer input as the cursor enters it or during short input probes, which may affect a click, and it cannot hide while such a window confines the cursor. If you turn off hover hiding, the HUD stays visible and remains click-through at all times.
 

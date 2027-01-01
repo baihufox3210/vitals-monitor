@@ -1,5 +1,6 @@
-// The actual CLI must never report success for an unconfirmed stop. Run with
-// a private PATH so these cases cannot contact the user's systemd or HUD.
+// The actual CLI must never report success for an unconfirmed stop. Run with a
+// private PATH and no session bus so these cases cannot contact the user's
+// systemd or HUD.
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
@@ -9,6 +10,7 @@ fn stop_requires_confirmed_service_state() {
     let query = |operation: &str, state: &str| {
         Command::new(env!("CARGO_BIN_EXE_vitals-monitor"))
             .env("PATH", &dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
             .env("TEST_STATE", state)
             .args(["--control", operation])
             .output()

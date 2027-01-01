@@ -1,0 +1,119 @@
+.settings { background-color: @vm_window; color: @vm_text; }
+.settings headerbar { background: @vm_window; color: @vm_text; border: 0; box-shadow: none; }
+.settings headerbar windowcontrols > button { color: @vm_text; }
+.settings .master { margin: 0 6px; }
+
+.settings .muted, .settings .note, .settings .group-title { color: @vm_muted; }
+.settings .group-title { font-size: 0.92em; font-weight: bold; margin-left: 2px; }
+.settings .title, .settings .value { font-weight: 600; }
+.settings .value { font-feature-settings: "tnum"; }
+.settings .state { font-size: 1.7em; font-weight: bold; font-feature-settings: "tnum"; }
+.settings .warn { color: @vm_warn; }
+
+.settings .tabs {
+  margin: 4px 16px 0;
+  padding: 3px;
+  border-radius: 11px;
+  background-color: alpha(@vm_text, 0.07);
+}
+.settings .tabs > button {
+  min-width: 0;
+  min-height: 30px;
+  margin: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  box-shadow: none;
+  color: @vm_muted;
+  font-weight: 600;
+}
+.settings .tabs > button:hover { color: @vm_text; }
+.settings .tabs > button:checked {
+  background-color: @vm_tab;
+  color: @vm_text;
+  box-shadow: 0 1px 2px alpha(black, 0.16);
+}
+
+.settings .page { padding: 18px 16px 24px; }
+.settings .card {
+  background-color: @vm_card;
+  border: 1px solid @vm_line;
+  border-radius: 12px;
+}
+.settings .row { padding: 0 14px; }
+.settings .row > .note { margin: -4px 0 11px; font-size: 0.92em; }
+.settings .line { min-height: 48px; }
+.settings .card > .row:not(:first-child),
+.settings .rows > .row:not(:first-child),
+.settings .tile:not(:first-child) { border-top: 1px solid @vm_line; }
+.settings .recorder { padding: 16px; }
+
+.settings .tile { padding: 0 14px 0 6px; background: none; }
+.settings .tile:first-child { border-radius: 11px 11px 0 0; }
+.settings .tile:last-child { border-radius: 0 0 11px 11px; }
+.settings .tile.drop-before { box-shadow: inset 0 2px @vm_accent; }
+.settings .tile.drop-after { box-shadow: inset 0 -2px @vm_accent; }
+.settings .grip { padding: 7px 8px; border-radius: 8px; color: @vm_muted; }
+.settings .grip:hover { background-color: alpha(@vm_text, 0.07); color: @vm_text; }
+.settings .fields { padding: 0 0 10px 40px; }
+.settings .fields > flowboxchild { padding: 3px 0; background: none; }
+
+.settings button.quiet, .settings button.tinted, .settings button.primary,
+.settings button.details, .settings button.choice {
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  box-shadow: none;
+  color: @vm_text;
+  font-weight: 600;
+}
+.settings button.quiet, .settings button.tinted, .settings button.primary { padding: 6px 12px; }
+.settings button.details { padding: 6px 8px; }
+.settings button.choice { padding: 5px 11px; background-color: alpha(@vm_text, 0.06); }
+.settings button.quiet:hover, .settings button.details:hover { background-color: alpha(@vm_text, 0.07); }
+.settings button.tinted, .settings button.armed {
+  background-color: alpha(@vm_accent, 0.13);
+  color: @vm_accent;
+}
+.settings button.tinted:hover, .settings button.armed:hover { background-color: alpha(@vm_accent, 0.21); }
+.settings button.primary, .settings button.choice:checked {
+  background-color: @vm_accent;
+  color: @vm_on_accent;
+}
+.settings button.primary:hover { background-color: shade(@vm_accent, 1.08); }
+.settings button:disabled { opacity: 0.45; }
+.settings .linked > button.choice:not(:first-child) { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.settings .linked > button.choice:not(:last-child) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+
+.settings entry, .settings spinbutton, .settings dropdown > button, .settings .editor {
+  border: 1px solid @vm_line;
+  border-radius: 8px;
+  background: none;
+  background-color: alpha(@vm_text, 0.03);
+  box-shadow: none;
+  color: @vm_text;
+}
+.settings spinbutton > button { border: 0; background: none; box-shadow: none; color: @vm_muted; }
+.settings spinbutton > button:hover { color: @vm_text; }
+.settings .editor { background-color: @vm_card; }
+.settings textview, .settings textview > text { background: none; color: @vm_text; }
+.settings textview { padding: 10px 12px; }
+
+.settings switch { background-image: none; background-color: alpha(@vm_text, 0.2); border-color: transparent; }
+.settings switch:checked { background-color: @vm_accent; }
+.settings switch > slider { background-image: none; background-color: #ffffff; border-color: transparent; }
+.settings checkbutton > check { background-image: none; background-color: alpha(@vm_text, 0.04); border-color: alpha(@vm_text, 0.35); }
+.settings checkbutton > check:checked { background-color: @vm_accent; border-color: @vm_accent; color: @vm_on_accent; }
+
+.settings button:focus-visible, .settings .grip:focus-visible, .settings switch:focus-visible,
+.settings checkbutton:focus-visible > check {
+  outline: 2px solid alpha(@vm_accent, 0.75);
+  outline-offset: 1px;
+}
+.settings entry:focus-within, .settings spinbutton:focus-within, .settings .editor:focus-within {
+  outline: none;
+  border-color: @vm_accent;
+}
+
+.settings .footer { padding: 10px 16px 14px; }

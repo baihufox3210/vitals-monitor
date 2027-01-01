@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Vitals Monitor
+GenericName=Game Performance Overlay
+GenericName[zh_TW]=遊戲效能面板
+Comment=Set up the in-game overlay for FPS, frame times and hardware
+Comment[zh_TW]=設定遊戲 FPS、影格時間與硬體狀態面板
+Exec=vitals-monitor
+Icon=vitals-monitor
+Terminal=false
+StartupNotify=true
+Categories=System;Monitor;
+Keywords=fps;hud;overlay;gpu;frametime;game;

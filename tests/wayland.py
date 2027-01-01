@@ -7,6 +7,7 @@ systemctl and a short-lived sleep process. The preview briefly maps a real HUD.
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,14 +36,20 @@ def run(binary, directory):
         if not report["active"] and not report["saving"]:
             return report["last"]
 
-    def ready():
-        assert service.poll() is None, "HUD failed to launch"
+    def bus_call(method):
         return subprocess.run(
             ["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
              "--object-path", "/org/freedesktop/DBus", "--method",
-             "org.freedesktop.DBus.NameHasOwner", "io.github.vitalsmonitor.Overlay"],
+             f"org.freedesktop.DBus.{method}", "io.github.vitalsmonitor.Overlay"],
             capture_output=True, text=True, check=True, timeout=3,
-        ).stdout.strip() == "(true,)"
+        ).stdout.strip()
+
+    def owned():
+        return bus_call("NameHasOwner") == "(true,)"
+
+    def ready():
+        assert service.poll() is None, "HUD failed to launch"
+        return owned()
 
     target = f"vitals-test-{os.getpid()}"
     log = directory / "timing"
@@ -89,7 +96,15 @@ def run(binary, directory):
         service.terminate()
         assert service.wait(timeout=5) == 0
         assert json.loads(csv.with_suffix(".summary.json").read_text())["status"] == "completed"
-        print("Wayland recording, preview, process exit and service shutdown passed")
+
+        # A desktop whose systemd never reaches graphical-session.target cannot start the unit.
+        (directory / "unit-fails").touch()
+        control("preview", "{}", "direct")
+        assert control("status")["preview"]
+        pid = int(bus_call("GetConnectionUnixProcessID").strip("(),\n").split()[-1])
+        os.kill(pid, signal.SIGTERM)
+        wait_for(lambda: not owned())
+        print("Wayland recording, preview, process exit, shutdown and direct start passed")
     finally:
         for child in (game, service):
             if child.poll() is None:
@@ -110,7 +125,7 @@ def main():
         stub.write_text("""#!/bin/sh
 case "$*" in
   "--user show --property=ActiveState --value vitals-monitor-overlay.service") echo active ;;
-  "--user start vitals-monitor-overlay.service") exit 0 ;;
+  "--user start vitals-monitor-overlay.service") [ ! -e "$(dirname "$0")/unit-fails" ] ;;
   *) exit 2 ;;
 esac
 """)

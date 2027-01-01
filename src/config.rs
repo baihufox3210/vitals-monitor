@@ -780,16 +780,11 @@ pub(super) mod tests {
     #[test]
     fn editor_patch_keeps_fields_it_does_not_edit() {
         let fx = Fixture::new("keeps", Some(RICH));
-        // What the GTK editor sends: only the settings it changed.
+        // What the settings app sends: only the settings it changed.
         let before = Config::parse(RICH.as_bytes()).unwrap();
         let mut draft = before.clone();
         draft.width = 500;
-        draft.auto_detect = false;
-        draft.blacklist.clear();
-        let mut patch = before.changes(&draft);
-        // GTK never edits these two, so it never lists them.
-        patch.remove("auto_detect");
-        patch.remove("blacklist");
+        let patch = before.changes(&draft);
         assert_eq!(patch.keys().collect::<Vec<_>>(), ["width"]);
         fx.update(Value::Object(patch)).unwrap();
         let disk = fx.disk();

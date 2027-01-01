@@ -152,7 +152,9 @@ impl Overlay {
     pub fn new(app: &Application, config: Config) -> Result<Rc<RefCell<Self>>, &'static str> {
         // The protocol places this surface above fullscreen windows without taking keyboard focus.
         if !gtk4_layer_shell::is_supported() {
-            return Err("The HUD needs a Wayland compositor with layer-shell support.");
+            return Err(
+                "遊戲內面板需要支援 layer-shell 的 Wayland 桌面，例如 niri、Hyprland、Sway 或 KDE Plasma。",
+            );
         }
         let window = Window::new();
         window.set_application(Some(app));

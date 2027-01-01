@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Patch},
     overlay::Overlay,
+    service,
     status::RecordingReport,
 };
 use gtk::{
@@ -8,7 +9,7 @@ use gtk::{
     glib::{self, translate::ToGlibPtr},
     prelude::*,
 };
-use std::{cell::RefCell, collections::VecDeque, ffi::CString, process::Command, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, ffi::CString, rc::Rc};
 
 type Hud = Rc<RefCell<Overlay>>;
 
@@ -303,39 +304,13 @@ const STOPPED: &str = r#"{"version":1,"service":"stopped","rows":[]}"#;
 /// What the recording commands print when the service is not running: nothing is recording.
 const NOT_RECORDING: &str = r#"{"active":false,"saving":false,"current":null,"last":null}"#;
 
-/// Query the actual state, rather than interpreting all nonzero `is-active`
-/// exit codes (including bus failures) as a successful stop.
-fn service_ready(query: bool) -> Result<bool, String> {
-    let mut command = Command::new("systemctl");
-    command.arg("--user");
-    if query {
-        command.args(["show", "--property=ActiveState", "--value"]);
-    } else {
-        command.arg("start");
-    }
-    let output = command
-        .arg("vitals-monitor-overlay.service")
-        .output()
-        .map_err(|e| format!("無法執行 systemctl：{e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "systemctl ({})：{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    if !query {
-        return Ok(true);
-    }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "active" | "reloading" => Ok(true),
-        "inactive" | "failed" => Ok(false),
-        state => Err(format!("無法確認面板服務狀態（{state}），請稍後再試。")),
-    }
-}
-
 pub fn control(args: &[String]) -> i32 {
-    match service_ready(active_only(args)) {
+    let ready = if active_only(args) {
+        service::running()
+    } else {
+        service::start().map(|()| true)
+    };
+    match ready {
         Ok(true) => run(args),
         Ok(false) => {
             match args.get(2).map(String::as_str) {
@@ -354,7 +329,7 @@ pub fn control(args: &[String]) -> i32 {
 
 pub fn run(args: &[String]) -> i32 {
     let app = Application::new(
-        Some("io.github.vitalsmonitor.Overlay"),
+        Some(service::BUS_NAME),
         gio::ApplicationFlags::HANDLES_COMMAND_LINE,
     );
     app.connect_startup(crate::graceful_shutdown);

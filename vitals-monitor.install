@@ -6,6 +6,7 @@ For your graphical session, run:
   systemctl --user daemon-reload
   systemctl --user enable vitals-monitor-overlay.service
 
+Open Vitals Monitor from your application menu to set it up on any desktop.
 For DMS 2.1.2, rescan plugins and enable vitalsMonitor in DMS settings.
 Existing user-installed Vitals plugins or user units override system files;
 remove or update those copies if DMS or systemd still loads the old version.

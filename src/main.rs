@@ -6,6 +6,7 @@ mod hover;
 mod overlay;
 mod profiles;
 mod recording;
+mod service;
 mod settings;
 mod status;
 mod system;

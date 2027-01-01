@@ -2,7 +2,7 @@
 pkgname=vitals-monitor-git
 pkgver=0.1.1.r0.g0000000
 pkgrel=1
-pkgdesc='Wayland game performance overlay with a DMS dashboard'
+pkgdesc='Wayland game performance overlay with a settings app and DMS dashboard'
 arch=('x86_64')
 url='https://github.com/baihufox3210/vitals-monitor'
 license=('MIT')
@@ -39,6 +39,7 @@ package() {
   install -Dm755 target/release/vitals-monitor "$pkgdir/usr/bin/vitals-monitor"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/vitals-monitor/LICENSE"
   install -Dm644 assets/vitals-monitor.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vitals-monitor.svg"
+  install -Dm644 assets/io.github.vitalsmonitor.VitalsMonitor.desktop -t "$pkgdir/usr/share/applications"
 
   install -Dm644 dms/vitals-monitor-overlay.service "$pkgdir/usr/lib/systemd/user/vitals-monitor-overlay.service"
   grep -Fq '%h/.local/bin/vitals-monitor' "$pkgdir/usr/lib/systemd/user/vitals-monitor-overlay.service"
