@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -623,7 +623,49 @@ impl FrameTail {
 
 const PROC: &str = "/proc";
 const CMDLINE_LIMIT: u64 = 4096;
+/// A modded Minecraft class path alone can take tens of kilobytes, ahead of the main class.
+const JAVA_CMDLINE_LIMIT: u64 = 256 * 1024;
 const ENVIRON_LIMIT: u64 = 64 * 1024;
+
+/// What a Minecraft client is called instead of `java`.
+const MINECRAFT: &str = "Minecraft";
+/// Main classes only a Minecraft client has. Servers use others.
+const MINECRAFT_MAINS: &[&str] = &[
+    "net.fabricmc.loader.impl.launch.knot.KnotClient",
+    "net.minecraft.client.main.Main",
+    "net.minecraft.launchwrapper.Launch",
+    "org.multimc.EntryPoint",
+    "org.prismlauncher.EntryPoint",
+    "org.quiltmc.loader.impl.launch.knot.KnotClient",
+];
+/// Native games and emulators that are often started without Steam. Only names that no ordinary
+/// program shares belong here.
+const NATIVE_GAMES: &[&str] = &[
+    "azahar",
+    "cemu",
+    "dolphin-emu",
+    "duckstation-qt",
+    "factorio",
+    "luanti",
+    "mcpelauncher-client",
+    "minetest",
+    "openrct2",
+    "openttd",
+    "osu!",
+    "pcsx2-qt",
+    "ppssppqt",
+    "ppssppsdl",
+    "pyrogenesis",
+    "retroarch",
+    "rpcs3",
+    "ryujinx",
+    "supertux2",
+    "supertuxkart",
+    "veloren-voxygen",
+    "xemu",
+    "xonotic-glx",
+    "xonotic-sdl",
+];
 
 /// Wine/Proton runtime processes with Windows-form names that are never the game.
 const WINE_RUNTIME: &[&str] = &[
@@ -696,11 +738,22 @@ struct Launch {
     app: u64,
 }
 
+/// What a command line says about its process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// A Windows program run by Wine.
+    Windows,
+    /// A native program recognised as a game by itself.
+    Game,
+    /// Any other native program; a game only with a Steam launch.
+    Other,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     process: Identity,
     rss: u64,
-    windows: bool,
+    kind: Kind,
     launch: Option<Launch>,
 }
 
@@ -758,6 +811,33 @@ fn is_windows_exe(path: &[u8]) -> bool {
         && path[0].is_ascii_alphabetic()
         && path[1..3] == *b":\\"
         && path[path.len() - 4..].eq_ignore_ascii_case(b".exe")
+}
+
+/// A Java process running a Minecraft client, whichever launcher started it.
+fn is_minecraft(cmdline: &[u8]) -> bool {
+    basename(argv0(cmdline)) == b"java"
+        && cmdline.split(|b| *b == 0).skip(1).any(|arg| {
+            // Forge shares its main class with the server, but only clients get an asset index.
+            arg == b"--assetIndex" || MINECRAFT_MAINS.iter().any(|main| arg == main.as_bytes())
+        })
+}
+
+/// A native build made by a common engine: Unreal's executable suffix, or the data that Unity and
+/// Godot keep next to the executable.
+fn is_engine_build(name: &str, exe: impl FnOnce() -> Option<PathBuf>) -> bool {
+    if name.ends_with("-Linux-Shipping") {
+        return true;
+    }
+    let Some(stem) = name
+        .strip_suffix(".x86_64")
+        .or_else(|| name.strip_suffix(".x86"))
+    else {
+        return false;
+    };
+    exe().is_some_and(|exe| {
+        exe.with_file_name(format!("{stem}_Data")).is_dir()
+            || exe.with_file_name(format!("{stem}.pck")).is_file()
+    })
 }
 
 /// The app ID of a `reaper SteamLaunch AppId=N -- ...` command line.
@@ -833,6 +913,13 @@ impl GameProbe {
         File::open(&self.path).is_ok_and(|f| f.take(limit).read_to_end(&mut self.buf).is_ok())
     }
 
+    fn read_cmdline(&mut self, pid: u32) -> bool {
+        self.read(pid, "cmdline", CMDLINE_LIMIT)
+            && (self.buf.len() as u64 != CMDLINE_LIMIT
+                || basename(argv0(&self.buf)) != b"java"
+                || self.read(pid, "cmdline", JAVA_CMDLINE_LIMIT))
+    }
+
     fn owned(&self, pid: u32) -> bool {
         fs::metadata(format!("{}/{pid}", self.root()))
             .is_ok_and(|meta| meta.uid() == unsafe { libc::geteuid() })
@@ -851,17 +938,30 @@ impl GameProbe {
             && basename(argv0(&self.buf)).eq_ignore_ascii_case(target)
     }
 
-    /// Classifies the command line in `buf`: `Some(windows)` unless blacklisted or a runtime helper.
-    fn screen(&self, blacklist: &[&str]) -> Option<bool> {
+    /// Classifies the command line of `pid` in `buf`, unless blacklisted or a runtime helper.
+    fn screen(&self, pid: u32, blacklist: &[&str]) -> Option<Kind> {
         let path = argv0(&self.buf);
         let name = std::str::from_utf8(basename(path)).ok()?;
         let windows = is_windows_exe(path);
         let runtime = if windows { WINE_RUNTIME } else { STEAM_RUNTIME };
-        let excluded = blacklist
-            .iter()
-            .chain(runtime)
-            .any(|b| name.eq_ignore_ascii_case(b));
-        (!name.is_empty() && !excluded).then_some(windows)
+        let listed = |list: &[&str], name: &str| list.iter().any(|b| name.eq_ignore_ascii_case(b));
+        if name.is_empty() || listed(blacklist, name) || listed(runtime, name) {
+            return None;
+        }
+        if windows {
+            return Some(Kind::Windows);
+        }
+        if is_minecraft(&self.buf) {
+            return (!listed(blacklist, MINECRAFT)).then_some(Kind::Game);
+        }
+        let exe = || fs::read_link(format!("{}/{pid}/exe", self.root())).ok();
+        Some(
+            if listed(NATIVE_GAMES, name) || is_engine_build(name, exe) {
+                Kind::Game
+            } else {
+                Kind::Other
+            },
+        )
     }
 
     fn launch_alive(&mut self, launch: Launch) -> bool {
@@ -874,7 +974,7 @@ impl GameProbe {
                 .is_some_and(|(id, _)| id == launch.reaper)
     }
 
-    fn evaluate(&mut self, pid: u32, windows: bool, launches: &[Launch]) -> Option<Candidate> {
+    fn evaluate(&mut self, pid: u32, kind: Kind, launches: &[Launch]) -> Option<Candidate> {
         if !self.owned(pid) {
             return None;
         }
@@ -883,14 +983,14 @@ impl GameProbe {
         } else {
             None
         };
-        if !windows && launch.is_none() {
+        if kind == Kind::Other && launch.is_none() {
             return None;
         }
         let (process, rss) = self.identity(pid)?;
         Some(Candidate {
             process,
             rss,
-            windows,
+            kind,
             launch,
         })
     }
@@ -900,8 +1000,8 @@ impl GameProbe {
         let pid = known.process.pid;
         // A successful exec keeps the PID and start time but may change credentials and environment.
         self.owned(pid)
-            && self.read(pid, "cmdline", CMDLINE_LIMIT)
-            && self.screen(blacklist) == Some(known.windows)
+            && self.read_cmdline(pid)
+            && self.screen(pid, blacklist) == Some(known.kind)
             && self
                 .identity(pid)
                 .is_some_and(|(id, _)| id == known.process)
@@ -919,7 +1019,7 @@ impl GameProbe {
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
                 continue;
             };
-            if pid <= 1 || !self.read(pid, "cmdline", CMDLINE_LIMIT) {
+            if pid <= 1 || !self.read_cmdline(pid) {
                 continue;
             }
             if let Some(app) = launch_app(&self.buf) {
@@ -928,25 +1028,30 @@ impl GameProbe {
                 {
                     launches.push(Launch { reaper, app });
                 }
-            } else if let Some(windows) = self.screen(blacklist) {
-                screened.push((pid, windows));
+            } else if let Some(kind) = self.screen(pid, blacklist) {
+                screened.push((pid, kind));
             }
         }
-        // Native processes need a live launch, which also bounds environ reads to Steam sessions.
+        // Other native processes need a live launch, which also bounds environ reads to Steam sessions.
         screened
             .into_iter()
-            .filter(|&(_, windows)| windows || !launches.is_empty())
-            .filter_map(|(pid, windows)| self.evaluate(pid, windows, &launches))
+            .filter(|&(_, kind)| kind != Kind::Other || !launches.is_empty())
+            .filter_map(|(pid, kind)| self.evaluate(pid, kind, &launches))
             .max_by_key(Candidate::rank)
     }
 
     /// Read the current image even for a cached process: exec preserves start time.
     pub fn identify(&mut self, pid: u32) -> Option<Game> {
         let (process, _) = self.identity(pid)?;
-        if !self.read(pid, "cmdline", CMDLINE_LIMIT) {
+        if !self.read_cmdline(pid) {
             return None;
         }
-        let exe = String::from_utf8_lossy(basename(argv0(&self.buf))).into_owned();
+        // Every Java program is called `java`, so profiles and the HUD could not tell them apart.
+        let exe = if is_minecraft(&self.buf) {
+            MINECRAFT.into()
+        } else {
+            String::from_utf8_lossy(basename(argv0(&self.buf))).into_owned()
+        };
         if exe.is_empty() {
             return None;
         }
@@ -1004,8 +1109,9 @@ impl GameProbe {
 
     /// Find a running game owned by this user, excluding blacklisted executable names.
     ///
-    /// A process qualifies with a Windows-form argv0 set by Wine (`X:\...\name.exe`), or with a
-    /// nonzero Steam app ID matching a live same-user `reaper SteamLaunch AppId=N`. Ordinary
+    /// A process qualifies with a Windows-form argv0 set by Wine (`X:\...\name.exe`), with a
+    /// nonzero Steam app ID matching a live same-user `reaper SteamLaunch AppId=N`, or as a native
+    /// game known by itself: a Minecraft client, a listed name or a common engine's build. Ordinary
     /// desktop and system processes never qualify. The result stays fixed while it is valid, unless
     /// two reviews in a row find the same clearly better process (a game started by a launcher
     /// that stays open). `hold` skips reviews, so a recording keeps its game.
@@ -1162,6 +1268,75 @@ mod probe_tests {
         assert_eq!(proc.probe().find_any(&[], false), None, "not a SteamLaunch");
         proc.add(599, LAUNCH, APP, 9, 1);
         assert_eq!(proc.probe().find_any(&[], false), Some(600));
+    }
+
+    #[test]
+    fn detects_minecraft_clients_but_no_other_java() {
+        let java = "/usr/lib/jvm/java-21/bin/java";
+        let long = format!("/libraries/{}", "mod.jar:".repeat(8000));
+        let forge = "cpw.mods.bootstraplauncher.BootstrapLauncher";
+        let clients: &[&[&str]] = &[
+            &[java, "-cp", "NewLaunch.jar", "org.prismlauncher.EntryPoint"],
+            &[java, "-cp", &long, "net.minecraft.client.main.Main"],
+            &[java, "-cp", &long, forge, "--assetIndex", "5"],
+        ];
+        for argv in clients {
+            let proc = desktop("minecraft");
+            proc.add(500, argv, &[], 8, 4000);
+            let mut probe = proc.probe();
+            assert_eq!(probe.find_any(&[], false), Some(500));
+            assert_eq!(probe.find_any(&[], false), Some(500), "stays valid");
+            assert_eq!(probe.identify(500).unwrap().exe, "Minecraft");
+            for name in ["java", "minecraft"] {
+                assert_eq!(proc.probe().find_any(&[name], false), None);
+            }
+        }
+        let proc = desktop("java");
+        proc.add(500, &[java, "-jar", "server.jar", "nogui"], &[], 8, 9000)
+            .add(501, &[java, "net.minecraft.server.Main"], &[], 8, 9000)
+            .add(
+                502,
+                &[java, forge, "--launchTarget", "forgeserver"],
+                &[],
+                8,
+                9,
+            )
+            .add(
+                503,
+                &[java, "-cp", &long, "com.intellij.idea.Main"],
+                &[],
+                8,
+                9,
+            )
+            .add(504, &["grep", "net.minecraft.client.main.Main"], &[], 8, 9);
+        let mut probe = proc.probe();
+        assert_eq!(probe.find_any(&[], false), None);
+        assert_eq!(probe.identify(503).unwrap().exe, "java");
+    }
+
+    #[test]
+    fn detects_native_games_without_steam() {
+        let proc = desktop("engines");
+        let games = proc.0.join("games");
+        fs::create_dir_all(games.join("Unity_Data")).unwrap();
+        fs::write(games.join("Godot.pck"), "").unwrap();
+        let found = |name: &str| {
+            proc.add(500, &[&format!("./{name}")], &[], 8, 100);
+            std::os::unix::fs::symlink(games.join(name), proc.0.join("500/exe")).unwrap();
+            proc.probe().find_any(&[], false).is_some()
+        };
+        for name in [
+            "Unity.x86_64",
+            "Godot.x86_64",
+            "Game-Linux-Shipping",
+            "osu!",
+            "RetroArch",
+        ] {
+            assert!(found(name), "{name}");
+        }
+        for name in ["tool.x86_64", "Unity", "osu", "retroarch-helper"] {
+            assert!(!found(name), "{name}");
+        }
     }
 
     #[test]

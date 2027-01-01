@@ -121,7 +121,22 @@ The module that writes the NGX log appends to it forever, about 40 MB per hour o
 
 The GTK and DMS editors merge independent changes to metrics and their fields by ID. If two windows make incompatible changes to the same position, reload the settings before retrying the reorder. Settings and profiles each have a 4 MiB limit. An oversized save leaves the existing file intact.
 
-By default the HUD hides while your pointer is over it, including in game, and once hidden it lets clicks through to the game. For games running under Xwayland, which includes Wine and Proton by default, the HUD reads the pointer position from X11 and never takes input, so this also works while a game confines the cursor to its window. Over native Wayland windows the HUD can briefly catch pointer input as the cursor enters it or during short input probes, which may affect a click, and it cannot hide while such a window confines the cursor. If you turn off hover hiding, the HUD stays visible and remains click-through at all times. Automatic game detection works for Wine and Proton games and for native games launched through Steam. For any other game, set the target process manually. If a clearly larger game process appears while a launcher is being tracked, the HUD switches to it within about 25 seconds, except during a recording.
+By default the HUD hides while your pointer is over it, including in game, and once hidden it lets clicks through to the game. For games running under Xwayland, which includes Wine and Proton by default, the HUD reads the pointer position from X11 and never takes input, so this also works while a game confines the cursor to its window. Over native Wayland windows the HUD can briefly catch pointer input as the cursor enters it or during short input probes, which may affect a click, and it cannot hide while such a window confines the cursor. If you turn off hover hiding, the HUD stays visible and remains click-through at all times.
+
+### Game detection
+
+Turn on automatic detection in Placement to follow whichever game is running. It recognises:
+
+- Wine and Proton games, from any launcher
+- Native games launched through Steam
+- Minecraft Java Edition clients from Prism Launcher, MultiMC, the official launcher and others, vanilla or modded; servers are ignored
+- Native Unreal, Unity and Godot builds with their usual file names, and a list of common native games and emulators such as osu!, RetroArch, Dolphin and RPCS3
+
+For any other game, set the target process manually. Exclude a program that is picked by mistake by its executable name. Minecraft is shown as `Minecraft` rather than `java`, which is also its name for profiles (`exe:Minecraft`).
+
+Detection finds the process, not its frame data. FPS and frame times still need an NGX log or GNUMON capture for that game, while hardware metrics work without them.
+
+If a clearly larger game process appears while a launcher is being tracked, the HUD switches to it within about 25 seconds, except during a recording.
 
 ### Game profiles and recordings
 
