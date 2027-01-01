@@ -10,6 +10,7 @@ use crate::{
         Source, Status,
     },
     system::SystemClient,
+    trim,
 };
 use gtk::{
     Application, DrawingArea, Grid, Label, Orientation, Window, gio,
@@ -132,7 +133,20 @@ pub struct Overlay {
     built: Option<Layout>,
     /// Where the FPS tile's numbers came from at the last sample, for diagnostics.
     origin: status::Frames,
+    trimming: Trimming,
 }
+
+/// Upkeep of the timing log between games.
+#[derive(Default)]
+struct Trimming {
+    next: Option<Instant>,
+    /// The log of the last game, which a profile may have chosen.
+    played: Option<String>,
+    /// The last problem, reported once.
+    problem: Option<String>,
+}
+
+const TRIM_CHECK: Duration = Duration::from_secs(60);
 
 impl Overlay {
     pub fn new(app: &Application, config: Config) -> Result<Rc<RefCell<Self>>, &'static str> {
@@ -199,6 +213,7 @@ impl Overlay {
             captured: None,
             built: None,
             origin: status::Frames::default(),
+            trimming: Trimming::default(),
         }));
 
         // GTK windows and handlers can outlive the main loop. Explicitly drain
@@ -217,6 +232,7 @@ impl Overlay {
                 return ControlFlow::Break;
             };
             Self::refresh(&overlay);
+            Self::trim_log(&overlay);
             ControlFlow::Continue
         });
         Ok(overlay)
@@ -443,6 +459,9 @@ impl Overlay {
         {
             self.finished(summary);
         }
+        if self.game.is_some() && !self.preview {
+            self.trimming.played = Some(self.config.timing_path.clone());
+        }
         self.pid = game.as_ref().map(Game::pid);
         self.game = game;
         if moved {
@@ -545,6 +564,57 @@ impl Overlay {
             profile: self.profile.clone(),
             recording: self.record_status(),
         }
+    }
+
+    /// Cuts the timing log down if the user set a limit and no game is running. [`trim`] makes sure
+    /// that nothing else uses the file.
+    fn trim_log(this: &Rc<RefCell<Self>>) {
+        let mut hud = this.borrow_mut();
+        let limit = hud.base.timing_log_limit_mb;
+        let now = Instant::now();
+        // A preview shows settings that were not saved, which must not remove anything.
+        if limit == 0
+            || hud.preview
+            || hud.pid.is_some()
+            || hud.recorder.is_active()
+            || hud.trimming.next.is_some_and(|at| now < at)
+        {
+            return;
+        }
+        hud.trimming.next = Some(now + TRIM_CHECK);
+        let mut paths = vec![hud.base.timing_path.clone()];
+        paths.extend(hud.trimming.played.clone().filter(|p| *p != paths[0]));
+        paths.retain(|path| !path.is_empty());
+        let weak = Rc::downgrade(this);
+        drop(hud);
+        let task = gio::spawn_blocking(move || {
+            let mut problem = None;
+            for path in paths {
+                match trim::trim(Path::new(&path), limit) {
+                    Ok(Some((before, after))) => eprintln!(
+                        "Trimmed {path} from {} to {} MiB",
+                        before >> 20,
+                        after >> 20
+                    ),
+                    Ok(None) => (),
+                    Err(e) => problem = Some(format!("Cannot trim {path}: {e}")),
+                }
+            }
+            problem
+        });
+        glib::spawn_future_local(async move {
+            if let Ok(problem) = task.await
+                && let Some(hud) = weak.upgrade()
+            {
+                let mut hud = hud.borrow_mut();
+                if problem != hud.trimming.problem {
+                    if let Some(problem) = &problem {
+                        eprintln!("{problem}");
+                    }
+                    hud.trimming.problem = problem;
+                }
+            }
+        });
     }
 
     fn refresh(this: &Rc<RefCell<Self>>) {

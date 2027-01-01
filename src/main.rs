@@ -9,6 +9,7 @@ mod recording;
 mod settings;
 mod status;
 mod system;
+mod trim;
 mod xpointer;
 
 use gtk::{Application, prelude::*};

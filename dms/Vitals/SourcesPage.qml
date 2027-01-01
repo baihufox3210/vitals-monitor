@@ -28,6 +28,29 @@ ColumnLayout {
             Accessible.name: "NGX 影格日誌"
         }
     }
+    // Shown only when the binary knows the setting.
+    HudControls.SettingRow {
+        visible: page.session.draft?.timing_log_limit_mb !== undefined
+        controlWidth: page.railWidth * 0.58
+        title: "日誌上限 (MB)"
+        HudControls.NumberInput {
+            session: page.session
+            setting: "timing_log_limit_mb"
+            from: 0
+            to: 10000
+            stepSize: 10
+            Accessible.name: "日誌上限 (MB)，0 表示不清理"
+        }
+    }
+    HudControls.Label {
+        Layout.fillWidth: true
+        Layout.topMargin: 4
+        Layout.bottomMargin: 8
+        visible: page.session.draft?.timing_log_limit_mb !== undefined
+        muted: true
+        wrapMode: Text.Wrap
+        text: "0 表示不清理。設定後，日誌在遊戲結束後若超過上限（至少 10 MB），只會保留最後約 10 MB，較早的影格紀錄無法復原。"
+    }
     HudControls.SettingRow {
         controlWidth: page.railWidth * 0.58
         title: "GNUMON CLI"
