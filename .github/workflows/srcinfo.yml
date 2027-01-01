@@ -18,27 +18,32 @@ jobs:
     container: archlinux:latest
 
     steps:
+      # Before the checkout, which needs git to leave a repository that can be committed to.
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: true
 
-      - name: Install makepkg dependencies
-        run: |
-          pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed base-devel
-
       - name: Generate SRCINFO
         run: |
-          makepkg --printsrcinfo > .SRCINFO
+          # makepkg refuses to run as root.
+          useradd -m builder
+          install -d -o builder /tmp/srcinfo
+          install -o builder -m644 PKGBUILD vitals-monitor.install /tmp/srcinfo/
+          su builder -c 'cd /tmp/srcinfo && makepkg --printsrcinfo > .SRCINFO'
+          cp /tmp/srcinfo/.SRCINFO .SRCINFO
 
       - name: Commit SRCINFO
         run: |
-          if ! git diff --quiet -- .SRCINFO; then
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git add .SRCINFO
+          # Compared after staging, so that a new file counts as a change.
+          if ! git diff --cached --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email \
               "41898282+github-actions[bot]@users.noreply.github.com"
-            git add .SRCINFO
             git commit -m "Update .SRCINFO"
             git push
           fi
-
