@@ -11,7 +11,7 @@ use std::{cell::Cell, fmt::Write as _, rc::Rc};
 pub const NAME: i32 = 64;
 const GAP: i32 = 12;
 /// What the stylesheet pads the body with, left and right together.
-const PADDING: i32 = 28;
+const PADDING: i32 = 32;
 /// Units next to normal numbers, and next to the large ones above the bars.
 const SMALL: &str = "88%";
 const SMALL_IN_LEAD: &str = "62%";
@@ -224,7 +224,7 @@ fn markup(text: &str, small: &str) -> String {
 fn dim(out: &mut String, small: &str, text: &str) {
     let _ = write!(
         out,
-        "<span alpha=\"65%\" size=\"{small}\">{}</span>",
+        "<span alpha=\"65%\" weight=\"500\" size=\"{small}\">{}</span>",
         glib::markup_escape_text(text)
     );
 }
@@ -263,7 +263,7 @@ mod tests {
     /// The text of `markup` with the dimmed runs in brackets.
     fn plain(text: &str) -> String {
         markup(text, "88%")
-            .replace("<span alpha=\"65%\" size=\"88%\">", "[")
+            .replace("<span alpha=\"65%\" weight=\"500\" size=\"88%\">", "[")
             .replace("</span>", "]")
             .replace('\u{2009}', "")
     }

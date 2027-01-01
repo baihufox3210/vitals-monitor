@@ -5,33 +5,33 @@ window.hud-surface {
 /* Standard, bars and strip */
 
 .hud {
-  font-family: "Adwaita Sans", "Inter", sans-serif;
+  font-family: "Vitals HUD", "Adwaita Sans", "Inter", sans-serif;
   font-feature-settings: "tnum";
-  font-size: 14px;
+  font-size: 16px;
+  font-weight: 600;
   color: #ffffff;
-  background: rgba(18, 18, 18, 0.68);
-  border-radius: 6px;
-  padding: 10px 14px;
+  background: rgba(13, 17, 32, 0.92);
+  border-radius: 10px;
+  padding: 11px 16px 12px;
   text-shadow: none;
   box-shadow: none;
 }
 
-.hud .metric { min-height: 24px; }
+.hud .metric { min-height: 26px; }
 
-.hud .metric-name { color: rgba(255, 255, 255, 0.65); }
+/* The only colour besides white. */
+.hud .frame-value { color: #5fe3a6; }
 
-.hud .metric-value,
-.hud .frame-value { font-weight: 500; }
+.hud .frame-title { color: rgba(255, 255, 255, 0.65); }
 
 .hud .frame-caption,
 .hud .frame-waiting {
   color: rgba(255, 255, 255, 0.65);
   font-size: 12px;
+  font-weight: 500;
 }
 
-.hud .chart { color: #7ddcae; }
-
-.hud .frame-title { color: rgba(255, 255, 255, 0.65); }
+.hud .chart { color: #5fe3a6; }
 
 .hud .frame-history {
   border-top: 1px solid rgba(255, 255, 255, 0.14);
@@ -41,18 +41,16 @@ window.hud-surface {
 
 .hud .lead { margin-bottom: 6px; }
 
-.hud .lead .metric-value {
-  font-size: 20px;
-  font-weight: 600;
-}
+.hud .lead .metric-value { font-size: 23px; }
 
-.hud.strip { padding: 4px 14px; }
+.hud.strip { padding: 4px 16px; }
 
 /* Classic */
 
 .hud.classic {
   font-family: "DejaVu Sans Mono";
   font-size: 13px;
+  font-weight: normal;
   color: #e8edf5;
   text-shadow: none;
   box-shadow: none;
@@ -145,6 +143,7 @@ window.hud-surface {
 .hud.classic .frame-caption,
 .hud.classic .frame-waiting {
   color: #91a1b4;
+  font-weight: normal;
   font-size: 10px;
 }
 

@@ -224,4 +224,4 @@ Before tagging, configure the repository secret `ARCH_SIGNING_KEY` with an ASCII
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The HUD font in `assets/fonts` is derived from [Saira](https://github.com/google/fonts/tree/main/ofl/sairasemicondensed) and licensed under the [SIL Open Font License](assets/fonts/OFL.txt).

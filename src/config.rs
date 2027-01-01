@@ -189,7 +189,7 @@ impl Tile {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Style {
-    /// The classic table in neutral colours and a proportional font.
+    /// The classic table without its title, in the HUD font.
     #[default]
     Standard,
     /// Loads as bars, under the frame rate.

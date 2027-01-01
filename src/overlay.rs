@@ -851,7 +851,7 @@ impl Overlay {
                 self.readouts.insert(tile.metric, readout);
             }
             if frame && tile.wants_field("graph") {
-                let graph = chart(Rc::clone(&self.history), 18);
+                let graph = chart(Rc::clone(&self.history), 18, false);
                 graph.set_width_request(110);
                 graph.set_valign(gtk::Align::Center);
                 entry.append(&graph);
@@ -881,7 +881,7 @@ impl Overlay {
         if !tile.wants_field("graph") {
             return;
         }
-        let graph = chart(Rc::clone(&self.history), 30);
+        let graph = chart(Rc::clone(&self.history), 30, false);
         let stack = gtk::Overlay::new();
         stack.set_child(Some(&graph));
         let waiting = hud_label("等待影格資料", "frame-waiting", 0.5);
@@ -992,7 +992,7 @@ impl Overlay {
                 panel.append(&row);
                 if show_graph {
                     let frame_overlay = gtk::Overlay::new();
-                    let graph = chart(Rc::clone(&self.history), 35);
+                    let graph = chart(Rc::clone(&self.history), 35, classic);
                     frame_overlay.set_child(Some(&graph));
                     let waiting = hud_label("WAITING FOR FRAME DATA", "frame-waiting", 0.5);
                     frame_overlay.add_overlay(&waiting);
@@ -1096,6 +1096,7 @@ impl Overlay {
 
     fn update_tiles(&mut self, wants_frames: bool, frames: Option<Frames>, capture: Option<f64>) {
         let table = self.config.style.has_columns();
+        let classic = self.config.style == Style::Classic;
         if wants_frames {
             if let Some(readout) = self.readouts.get_mut(&Metric::Fps) {
                 let want_native = self.config.wants_field(Metric::Fps, "native");
@@ -1103,8 +1104,8 @@ impl Overlay {
                 let left = frames
                     .map(|f| format!("{:.0}", f.render))
                     .unwrap_or_else(|| "--".into());
-                let right = capture
-                    .or_else(|| frames.and_then(|f| f.generated))
+                let output = output_fps(frames, capture, want_native);
+                let right = output
                     .map(|v| format!("{v:.0}"))
                     .unwrap_or_else(|| "--".into());
                 // Large numbers and the strip have no name in front of them.
@@ -1125,7 +1126,7 @@ impl Overlay {
                 self.origin = status::Frames {
                     shown: true,
                     native: (want_native && frames.is_some()).then_some(Origin::Ngx),
-                    output: if !want_output {
+                    output: if !want_output || output.is_none() {
                         None
                     } else if capture.is_some() {
                         Some(Origin::Gnumon)
@@ -1232,7 +1233,7 @@ impl Overlay {
                         let span = if table { "30s" } else { "30 秒" };
                         set(
                             scale,
-                            &format!("{span}   0–{:.0} ms", chart_scale(&history)),
+                            &format!("{span}   0–{:.0} ms", chart_scale(&history, classic)),
                         );
                     }
                     updated
@@ -1266,6 +1267,16 @@ impl Overlay {
         } else {
             self.origin = status::Frames::default();
         }
+    }
+}
+
+/// The output frame rate. With the native rate beside it, a capture that only repeats that rate is
+/// left out: no frames are being generated. Frame generation at least doubles the rate.
+fn output_fps(frames: Option<Frames>, capture: Option<f64>, beside_native: bool) -> Option<f64> {
+    match (frames, capture) {
+        (Some(f), Some(fps)) if beside_native && fps < f.render * 1.5 => None,
+        (_, Some(fps)) => Some(fps),
+        (f, None) => f.and_then(|f| f.generated),
     }
 }
 
@@ -1359,9 +1370,23 @@ fn advance(history: &mut Points, frames: Option<Frames>, now: Instant) -> bool {
     updated
 }
 
-fn chart_scale(history: &Points) -> f64 {
+/// The top of the graph in ms. The classic one never shows less than 40 ms; the others follow the
+/// frame times closely enough that a fast game does not leave the graph empty.
+fn chart_scale(history: &Points, classic: bool) -> f64 {
     let peak = history.iter().map(|s| s.2).fold(0_f64, f64::max);
-    (peak * 1.1 / 10.).ceil().max(4.) * 10.
+    if classic {
+        (peak * 1.1 / 10.).ceil().max(4.) * 10.
+    } else {
+        let mut usual: Vec<f64> = history
+            .iter()
+            .map(|s| s.1)
+            .filter(|v| !v.is_nan())
+            .collect();
+        usual.sort_by(f64::total_cmp);
+        let usual = usual.get(usual.len() / 2).copied().unwrap_or(0.);
+        // One long stall would flatten everything else for 30 seconds, so it runs off the top.
+        ((peak * 1.2).min(usual * 4.) / 5.).ceil().max(3.) * 5.
+    }
 }
 
 fn set(label: &Label, value: &str) {
@@ -1370,7 +1395,7 @@ fn set(label: &Label, value: &str) {
     }
 }
 
-fn chart(history: History, height: i32) -> DrawingArea {
+fn chart(history: History, height: i32, classic: bool) -> DrawingArea {
     let graph = DrawingArea::new();
     graph.set_height_request(height);
     graph.add_css_class("chart");
@@ -1391,10 +1416,56 @@ fn chart(history: History, height: i32) -> DrawingArea {
         };
         // GTK 4 paints the widget's CSS background and border itself, before this callback.
         let history = history.borrow();
-        let max = chart_scale(&history);
+        let max = chart_scale(&history, classic);
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        if !classic {
+            // A filled area reads as a level, where a lone line near the bottom looks like a border.
+            let fade = gtk::cairo::LinearGradient::new(0., 0., 0., h);
+            for (offset, alpha) in [(0., 0.45), (1., 0.06)] {
+                fade.add_color_stop_rgba(
+                    offset,
+                    f64::from(foreground.red()),
+                    f64::from(foreground.green()),
+                    f64::from(foreground.blue()),
+                    alpha * f64::from(foreground.alpha()),
+                );
+            }
+            let mut last = None;
+            for &(time, _, high) in history.iter() {
+                if high.is_nan() {
+                    if let Some(x) = last.take() {
+                        cr.line_to(x, h);
+                        cr.close_path();
+                    }
+                    continue;
+                }
+                let x = w * (1. - time.elapsed().as_secs_f64() / SPAN.as_secs_f64());
+                if last.replace(x).is_none() {
+                    cr.move_to(x, h);
+                }
+                cr.line_to(x, h * (1. - (high / max).min(1.)));
+            }
+            if let Some(x) = last {
+                cr.line_to(x, h);
+                cr.close_path();
+            }
+            if cr.set_source(&fade).is_ok() {
+                let _ = cr.fill();
+            }
+        }
         for (peak, alpha) in [(false, 0.32), (true, 1.)] {
+            // The fill already carries the average's weight.
+            if !classic && !peak {
+                continue;
+            }
             color(alpha);
-            cr.set_line_width(if peak { 1.8 } else { 1. });
+            cr.set_line_width(if !peak {
+                1.
+            } else if classic {
+                1.8
+            } else {
+                1.5
+            });
             let mut pen_down = false;
             for &(time, average, high) in history.iter() {
                 if high.is_nan() {
@@ -1402,7 +1473,7 @@ fn chart(history: History, height: i32) -> DrawingArea {
                     continue;
                 }
                 let x = w * (1. - time.elapsed().as_secs_f64() / SPAN.as_secs_f64());
-                let y = h * (1. - if peak { high } else { average } / max);
+                let y = h * (1. - (if peak { high } else { average } / max).min(1.));
                 if std::mem::replace(&mut pen_down, true) {
                     cr.line_to(x, y);
                 } else {
@@ -1424,7 +1495,7 @@ fn hover_allowed(visible: bool, preview: bool, preference: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Layout, Points, SPAN, advance, chart_scale, hover_allowed, recording_sample,
+        Layout, Points, SPAN, advance, chart_scale, hover_allowed, output_fps, recording_sample,
         resolve_profile,
     };
     use crate::{
@@ -1532,6 +1603,39 @@ mod tests {
     }
 
     #[test]
+    fn output_is_only_shown_with_frame_generation() {
+        let native = Frames {
+            render: 120.,
+            ..Frames::default()
+        };
+        let generating = Frames {
+            generated: Some(240.),
+            ..native
+        };
+        assert_eq!(output_fps(Some(native), None, true), None);
+        assert_eq!(output_fps(Some(native), Some(121.), true), None);
+        assert_eq!(output_fps(Some(native), Some(238.), true), Some(238.));
+        assert_eq!(output_fps(Some(generating), None, true), Some(240.));
+        // Without a native rate to compare with, the capture is all there is.
+        assert_eq!(output_fps(None, Some(121.), true), Some(121.));
+        assert_eq!(output_fps(Some(native), Some(121.), false), Some(121.));
+    }
+
+    #[test]
+    fn the_graph_scale_follows_fast_games_except_in_the_classic_style() {
+        let history: Points = [(Instant::now(), 8.3, 11.)].into();
+        assert_eq!(chart_scale(&history, false), 15.);
+        assert_eq!(chart_scale(&history, true), 40.);
+        let slow: Points = [(Instant::now(), 20., 50.)].into();
+        assert_eq!(chart_scale(&slow, false), 60.);
+        let stall: Points = [8.3, 8.3, 90.]
+            .map(|average| (Instant::now(), average, average * 2.5))
+            .into();
+        assert_eq!(chart_scale(&stall, false), 35.);
+        assert_eq!(chart_scale(&Points::new(), false), 15.);
+    }
+
+    #[test]
     fn missing_frames_leave_one_gap_and_history_ages_out() {
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
@@ -1551,7 +1655,7 @@ mod tests {
         assert!(advance(&mut history, None, at(5)));
         assert_eq!(history.len(), 2);
         assert_eq!(
-            chart_scale(&history),
+            chart_scale(&history, true),
             100.,
             "a gap does not affect the scale"
         );

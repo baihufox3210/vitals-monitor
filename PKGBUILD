@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc='Wayland game performance overlay with a settings app and DMS dashboard'
 arch=('x86_64')
 url='https://github.com/baihufox3210/vitals-monitor'
-license=('MIT')
+license=('MIT' 'OFL-1.1')
 depends=('gtk4' 'gtk4-layer-shell' 'systemd')
 makedepends=('git' 'rust' 'pkgconf')
 optdepends=('nvidia-utils: NVIDIA GPU and VRAM metrics'
@@ -38,6 +38,7 @@ package() {
   cd "$srcdir/vitals-monitor"
   install -Dm755 target/release/vitals-monitor "$pkgdir/usr/bin/vitals-monitor"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/vitals-monitor/LICENSE"
+  install -Dm644 assets/fonts/OFL.txt "$pkgdir/usr/share/licenses/vitals-monitor/OFL.txt"
   install -Dm644 assets/vitals-monitor.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vitals-monitor.svg"
   install -Dm644 assets/io.github.vitalsmonitor.VitalsMonitor.desktop -t "$pkgdir/usr/share/applications"
 

@@ -1,5 +1,6 @@
 mod config;
 mod dms;
+mod font;
 mod frames;
 mod gnumon;
 mod hover;
@@ -80,6 +81,7 @@ fn main() {
         Some("--profiles") => std::process::exit(profiles::run(args)),
         Some("--hud") => {
             software_rendering();
+            font::load();
             std::process::exit(dms::run(&["vitals-monitor".into(), "serve".into()]))
         }
         Some("--control") => {
