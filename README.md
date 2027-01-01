@@ -1,8 +1,9 @@
-<p align="center">
-  <img src="assets/vitals-monitor.png" width="112" height="112" alt="Vitals Monitor icon">
-</p>
-
-<h1 align="center">Vitals Monitor</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+    <img src="assets/wordmark-light.svg" width="480" alt="Vitals Monitor">
+  </picture>
+</h1>
 
 <p align="center">
   Real-time game vitals for Wayland: a layer-shell overlay for frame pacing and hardware health,<br>
