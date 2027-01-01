@@ -14,6 +14,7 @@ use gtk::{
 };
 use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 
+const LOG_LIMIT_HELP: &str = "0 表示不清理。設定後，日誌在遊戲結束後若超過上限（至少 10 MB），只會保留最後約 10 MB，較早的影格紀錄無法復原。";
 const THEME: &str = include_str!("theme.css");
 
 fn label(text: &str, class: &str) -> Label {
@@ -548,9 +549,20 @@ pub fn open(app: &Application) {
     sources.append(&label("資料來源", "group-title"));
     let target = entry(&config.target);
     let timing = entry(&config.timing_path);
+    let log_limit = number(
+        config.timing_log_limit_mb as i32,
+        0.,
+        crate::config::LOG_LIMIT_MAX.into(),
+    );
+    log_limit.set_increments(10., 100.);
+    log_limit.set_tooltip_text(Some(LOG_LIMIT_HELP));
     let gnumon = entry(&config.gnumon);
     field(&sources, "遊戲執行檔", &target);
     field(&sources, "NGX 影格日誌", &timing);
+    field(&sources, "日誌上限 (MB)", &log_limit);
+    let limit_note = label(LOG_LIMIT_HELP, "muted");
+    limit_note.set_wrap(true);
+    sources.append(&limit_note);
     field(&sources, "GNUMON CLI", &gnumon);
     let note = label(
         "FPS 依序顯示原生與輸出幀率。沒有 GNUMON 資料時，輸出幀率由 NGX 日誌估算。",
@@ -641,6 +653,7 @@ pub fn open(app: &Application) {
                 .to_string(),
             target: target.text().trim().to_string(),
             timing_path: timing.text().trim().to_string(),
+            timing_log_limit_mb: log_limit.value_as_int().max(0) as u32,
             gnumon: gnumon.text().trim().to_string(),
             gpu: gpu
                 .selected_id()

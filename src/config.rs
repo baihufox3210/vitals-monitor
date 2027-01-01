@@ -179,6 +179,10 @@ pub struct BlacklistEntry {
     pub enabled: bool,
 }
 
+/// Bounds of [`Config::timing_log_limit_mb`] when it is on.
+pub const LOG_LIMIT_MIN: u32 = 10;
+pub const LOG_LIMIT_MAX: u32 = 10_000;
+
 #[derive(Clone, Serialize, Deserialize)]
 // Missing fields come from `base`, which skips the Steam library scan; `parse` only runs that scan
 // when the timing path is actually absent, so an apply or preview never touches library disks.
@@ -199,6 +203,8 @@ pub struct Config {
     // Only a missing key scans; an explicit "" is kept as the user's choice.
     #[serde(default = "discover_timing")]
     pub timing_path: String,
+    /// Cut the timing log down after the game once it is larger than this; 0 never touches it.
+    pub timing_log_limit_mb: u32,
     pub gnumon: String,
     #[serde(default)]
     pub blacklist: Vec<BlacklistEntry>,
@@ -234,6 +240,7 @@ impl Config {
             css: String::new(),
             target: "Client-Win64-Shipping.exe".into(),
             timing_path: String::new(),
+            timing_log_limit_mb: 0,
             gnumon: env::var("HOME")
                 .map(|home| format!("{home}/gnumon/build/gnumon-cli"))
                 .unwrap_or_default(),
@@ -627,6 +634,11 @@ impl Config {
         config.width = config.width.clamp(180, 1000);
         config.x = config.x.clamp(0, 500);
         config.y = config.y.clamp(0, 500);
+        if config.timing_log_limit_mb > 0 {
+            config.timing_log_limit_mb = config
+                .timing_log_limit_mb
+                .clamp(LOG_LIMIT_MIN, LOG_LIMIT_MAX);
+        }
         config
     }
 
@@ -907,6 +919,18 @@ pub(super) mod tests {
         let mut keys: Vec<_> = a.changes(&b).keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["css", "tiles"]);
+    }
+
+    #[test]
+    fn the_log_limit_is_off_unless_set_and_then_bounded() {
+        let limit = |json: &str| Config::parse(json.as_bytes()).unwrap().timing_log_limit_mb;
+        assert_eq!(limit(r#"{"timing_path":""}"#), 0);
+        assert_eq!(limit(r#"{"timing_path":"","timing_log_limit_mb":0}"#), 0);
+        assert_eq!(limit(r#"{"timing_path":"","timing_log_limit_mb":3}"#), 10);
+        assert_eq!(
+            limit(r#"{"timing_path":"","timing_log_limit_mb":250}"#),
+            250
+        );
     }
 
     #[test]
