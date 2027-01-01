@@ -88,7 +88,7 @@ DashTabComponent {
 
             Rectangle {
                 objectName: "tabSelection"
-                readonly property Item selectedTab: root.page < navigation.count ? navigation.itemAt(root.page) : null
+                readonly property Item selectedTab: root.page < navigation.created ? navigation.itemAt(root.page) : null
                 x: tabs.x + (selectedTab?.x ?? 0)
                 y: tabs.y
                 width: selectedTab?.width ?? 0
@@ -119,6 +119,9 @@ DashTabComponent {
 
                 Repeater {
                     id: navigation
+                    // itemAt() does not notify, and Dash creates the tabs asynchronously.
+                    property int created: 0
+                    onItemAdded: created++
                     model: root.sections
                     delegate: Controls.Button {
                         id: tabButton
