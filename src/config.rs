@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -61,12 +62,12 @@ impl Metric {
     /// The name in the bars and strip styles.
     pub fn short_title(self) -> &'static str {
         match self {
-            Self::GameProc => "遊戲",
-            Self::Disk => "磁碟",
-            Self::Network => "網路",
-            Self::FrameStats => "穩定度",
+            Self::GameProc => tr("HUD|遊戲"),
+            Self::Disk => tr("磁碟"),
+            Self::Network => tr("網路"),
+            Self::FrameStats => tr("穩定度"),
             Self::Dlss => "DLSS",
-            Self::FrameTime => "影格",
+            Self::FrameTime => tr("影格"),
             _ => self.title(),
         }
     }
@@ -201,7 +202,7 @@ pub enum Style {
 }
 
 impl Style {
-    pub const ALL: [(Self, &str); 4] = [
+    pub const ALL: [(Self, &'static str); 4] = [
         (Self::Standard, "標準"),
         (Self::Bars, "橫條"),
         (Self::Strip, "單行"),
@@ -279,6 +280,8 @@ pub struct Config {
     pub blacklist: Vec<BlacklistEntry>,
     /// `GpuChoice::id` of the GPU to monitor; empty means automatic.
     pub gpu: String,
+    /// A code from `i18n::LANGUAGES`; empty follows the system.
+    pub language: String,
 }
 
 impl Default for Config {
@@ -316,6 +319,7 @@ impl Config {
                 .unwrap_or_default(),
             blacklist: Vec::new(),
             gpu: String::new(),
+            language: String::new(),
         }
     }
 }
@@ -346,6 +350,17 @@ fn discover_timing() -> String {
         .find(|file| file.parent().is_some_and(|p| p.is_dir()))
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Applies the saved language for messages printed before, or without, loading the settings.
+/// Reads nothing else, so that it stays cheap and cannot fail on the rest of the file.
+pub fn use_saved_language() {
+    let saved = read_document(&config_path())
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+    let language = saved.as_ref().and_then(|value| value.get("language"));
+    crate::i18n::set(language.and_then(Value::as_str).unwrap_or_default());
 }
 
 fn config_path() -> PathBuf {
@@ -452,9 +467,9 @@ impl TilePatch {
                 continue;
             }
             if *slot != before.metric {
-                return Err(invalid(
+                return Err(invalid(tr(
                     "另一個視窗已變更指標順序，請重新載入設定後再排序。",
-                ));
+                )));
             }
             *slot = after.metric;
         }

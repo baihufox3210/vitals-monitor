@@ -5,6 +5,7 @@
 //! Later features add fields (every field has a default, and `version` says which fields to
 //! expect), so consumers should ignore what they do not know.
 
+use crate::i18n::{tr, trf};
 use crate::recording::{RecordingStatus, RecordingSummary};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -135,6 +136,8 @@ pub enum Level {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Row {
+    /// Stable across languages, for views that look a row up.
+    pub id: &'static str,
     pub label: &'static str,
     pub text: String,
     pub level: Level,
@@ -165,10 +168,10 @@ pub fn clock(unix_ms: u64) -> String {
 
 pub fn age(ms: u64) -> String {
     match ms {
-        0..=999 => "不到 1 秒".into(),
-        1000..=59_999 => format!("{} 秒", ms / 1000),
-        60_000..=3_599_999 => format!("{} 分鐘", ms / 60_000),
-        _ => format!("{} 小時", ms / 3_600_000),
+        0..=999 => tr("不到 1 秒").into(),
+        1000..=59_999 => trf("{0} 秒", &[&(ms / 1000)]),
+        60_000..=3_599_999 => trf("{0} 分鐘", &[&(ms / 60_000)]),
+        _ => trf("{0} 小時", &[&(ms / 3_600_000)]),
     }
 }
 
@@ -191,8 +194,8 @@ impl<S> Source<S> {
 
     fn last(&self) -> String {
         match (self.last_sample_age_ms, self.last_sample_unix_ms) {
-            (Some(ms), Some(at)) => format!("上次成功取樣：{}前（{}）", age(ms), clock(at)),
-            _ => "尚未成功取樣".into(),
+            (Some(ms), Some(at)) => trf("上次成功取樣：{0}前（{1}）", &[&age(ms), &clock(at)]),
+            _ => tr("尚未成功取樣").into(),
         }
     }
 }
@@ -216,27 +219,34 @@ impl Status {
         let (level, text) = match (&p.active, &p.error) {
             (Some(name), Some(error)) => (
                 Level::Warn,
-                format!("無法重新載入設定檔，沿用「{name}」：{error}"),
+                trf("無法重新載入設定檔，沿用「{0}」：{1}", &[&name, &error]),
             ),
             (Some(name), None) => (
                 Level::Ok,
-                format!(
-                    "使用「{name}」（{}）",
-                    if p.matched_by == Some("steam_app_id") {
-                        "依 Steam ID 符合"
-                    } else {
-                        "依執行檔名稱符合"
-                    }
+                trf(
+                    "使用「{0}」（{1}）",
+                    &[
+                        &name,
+                        &if p.matched_by == Some("steam_app_id") {
+                            tr("依 Steam ID 符合")
+                        } else {
+                            tr("依執行檔名稱符合")
+                        },
+                    ],
                 ),
             ),
             (None, Some(error)) => (
                 Level::Warn,
-                format!("無法讀取設定檔，改用全域設定：{error}"),
+                trf("無法讀取設定檔，改用全域設定：{0}", &[&error]),
             ),
-            (None, None) => (Level::Info, "沒有符合的遊戲設定檔，使用全域設定。".into()),
+            (None, None) => (
+                Level::Info,
+                tr("沒有符合的遊戲設定檔，使用全域設定。").into(),
+            ),
         };
         Row {
-            label: "遊戲設定檔",
+            id: "profile",
+            label: tr("遊戲設定檔"),
             text,
             level,
         }
@@ -251,16 +261,18 @@ impl Status {
                 } else {
                     Level::Ok
                 },
-                format!(
-                    "錄製中：{} 筆，已 {}（{}）{}",
-                    now.samples,
-                    age(now.elapsed_ms),
-                    now.csv_path,
-                    match (&now.error, now.truncated) {
-                        (Some(e), _) => format!(" 寫入失敗：{e}"),
-                        (None, true) => " 已達筆數上限，不再記錄。".into(),
-                        _ => String::new(),
-                    }
+                trf(
+                    "錄製中：{0} 筆，已 {1}（{2}）{3}",
+                    &[
+                        &now.samples,
+                        &age(now.elapsed_ms),
+                        &now.csv_path,
+                        &match (&now.error, now.truncated) {
+                            (Some(e), _) => trf(" 寫入失敗：{0}", &[&e]),
+                            (None, true) => tr(" 已達筆數上限，不再記錄。").into(),
+                            _ => String::new(),
+                        },
+                    ],
                 ),
             ),
             (None, Some(last)) => (
@@ -269,13 +281,14 @@ impl Status {
                 } else {
                     Level::Warn
                 },
-                format!("上次錄製：{} 筆（{}）", last.samples, last.csv_path),
+                trf("上次錄製：{0} 筆（{1}）", &[&last.samples, &last.csv_path]),
             ),
-            (None, None) if r.saving => (Level::Info, "已停止錄製，正在儲存摘要…".into()),
-            (None, None) => (Level::Info, "未錄製。".into()),
+            (None, None) if r.saving => (Level::Info, tr("已停止錄製，正在儲存摘要…").into()),
+            (None, None) => (Level::Info, tr("未錄製。").into()),
         };
         Row {
-            label: "錄製",
+            id: "recording",
+            label: tr("錄製"),
             text,
             level,
         }
@@ -293,27 +306,28 @@ impl Status {
                 Level::Ok,
                 format!(
                     "{} · PID {pid}",
-                    p.name.as_deref().unwrap_or("（未知名稱）")
+                    p.name.as_deref().unwrap_or(tr("（未知名稱）"))
                 ),
             ),
             (Detection::Inactive, _) => (
                 Level::Info,
-                "面板未啟用，尚未偵測。啟用面板，或按「預覽」即可開始偵測。".into(),
+                tr("面板未啟用，尚未偵測。啟用面板，或按「預覽」即可開始偵測。").into(),
             ),
             _ if p.mode == "auto" => (
                 Level::Warn,
-                "找不到遊戲程序。請確認遊戲已啟動，且沒有被排除。".into(),
+                tr("找不到遊戲程序。請確認遊戲已啟動，且沒有被排除。").into(),
             ),
             _ => (
                 Level::Warn,
-                format!(
-                    "找不到「{}」。請確認遊戲已啟動，且「遊戲執行檔」與程序名稱一致。",
-                    p.name.as_deref().unwrap_or("")
+                trf(
+                    "找不到「{0}」。請確認遊戲已啟動，且「遊戲執行檔」與程序名稱一致。",
+                    &[&p.name.as_deref().unwrap_or("")],
                 ),
             ),
         };
         Row {
-            label: "遊戲程序",
+            id: "process",
+            label: tr("遊戲程序"),
             text,
             level,
         }
@@ -322,45 +336,54 @@ impl Status {
     fn ngx_row(&self) -> Row {
         let s = &self.ngx;
         let path = if s.path.is_empty() {
-            "（未設定）"
+            tr("（未設定）")
         } else {
             &s.path
         };
         let (level, text) = match s.state {
-            NgxState::NotRequested => (Level::Info, "未使用：沒有啟用 FPS 或影格相關項目。".into()),
-            NgxState::WaitingForGame => (Level::Info, "等待遊戲程序。".into()),
-            NgxState::Idle => (Level::Info, "面板目前未顯示，不取樣。".into()),
+            NgxState::NotRequested => (
+                Level::Info,
+                tr("未使用：沒有啟用 FPS 或影格相關項目。").into(),
+            ),
+            NgxState::WaitingForGame => (Level::Info, tr("等待遊戲程序。").into()),
+            NgxState::Idle => (Level::Info, tr("面板目前未顯示，不取樣。").into()),
             NgxState::Missing if s.path.is_empty() => (
                 Level::Warn,
-                "尚未設定影格日誌路徑，沒有原生 FPS。請在上方填入 NGX 影格日誌。".into(),
+                tr("尚未設定影格日誌路徑，沒有原生 FPS。請在上方填入 NGX 影格日誌。").into(),
             ),
             NgxState::Missing => (
                 Level::Warn,
-                format!("找不到 {path}。請確認路徑，以及遊戲已啟用 dlssg 影格日誌輸出。"),
+                trf(
+                    "找不到 {0}。請確認路徑，以及遊戲已啟用 dlssg 影格日誌輸出。",
+                    &[&path],
+                ),
             ),
             NgxState::Unreadable => (
                 Level::Warn,
-                format!("無法讀取 {path}。請檢查檔案權限，或該路徑是否為檔案。"),
+                trf(
+                    "無法讀取 {0}。請檢查檔案權限，或該路徑是否為檔案。",
+                    &[&path],
+                ),
             ),
             NgxState::Stale => (
                 Level::Warn,
-                format!(
-                    "日誌已 {} 未更新。遊戲可能在選單、暫停，或日誌輸出已停止。{}",
-                    age(s.file_age_ms.unwrap_or(0)),
-                    s.last()
+                trf(
+                    "日誌已 {0} 未更新。遊戲可能在選單、暫停，或日誌輸出已停止。{1}",
+                    &[&age(s.file_age_ms.unwrap_or(0)), &s.last()],
                 ),
             ),
             NgxState::NoData => (
                 Level::Warn,
-                format!(
-                    "可讀取 {path}，但沒有可辨識的影格資料。請確認這是 dlssg 的 frame_timing 日誌。{}",
-                    s.last()
+                trf(
+                    "可讀取 {0}，但沒有可辨識的影格資料。請確認這是 dlssg 的 frame_timing 日誌。{1}",
+                    &[&path, &s.last()],
                 ),
             ),
-            NgxState::Ok => (Level::Ok, format!("正常。{}", s.last())),
+            NgxState::Ok => (Level::Ok, trf("正常。{0}", &[&s.last()])),
         };
         Row {
-            label: "NGX 日誌",
+            id: "ngx",
+            label: tr("NGX 日誌"),
             text,
             level,
         }
@@ -369,31 +392,30 @@ impl Status {
     fn gnumon_row(&self) -> Row {
         let s = &self.gnumon;
         let path = if s.path.is_empty() {
-            "（未設定）"
+            tr("（未設定）")
         } else {
             &s.path
         };
         let (level, text) = match s.state {
-            GnumonState::NotRequested => (Level::Info, "未使用：輸出 FPS 項目未啟用。".into()),
-            GnumonState::WaitingForGame => (Level::Info, "等待遊戲程序。".into()),
-            GnumonState::Idle => (Level::Info, "面板目前未顯示，不取樣。".into()),
+            GnumonState::NotRequested => (Level::Info, tr("未使用：輸出 FPS 項目未啟用。").into()),
+            GnumonState::WaitingForGame => (Level::Info, tr("等待遊戲程序。").into()),
+            GnumonState::Idle => (Level::Info, tr("面板目前未顯示，不取樣。").into()),
             GnumonState::Unavailable => (
                 Level::Warn,
-                format!(
-                    "無法執行 GNUMON CLI：{path}。請確認路徑存在且可執行；在此之前輸出 FPS 只能由 NGX 日誌估算。"
-                ),
+                trf("無法執行 GNUMON CLI：{0}。請確認路徑存在且可執行；在此之前輸出 FPS 只能由 NGX 日誌估算。", &[&path]),
             ),
             GnumonState::NoRing => (
                 Level::Warn,
-                "遊戲尚未建立 GNUMON 擷取通道（/dev/shm/gnumon_ring_PID）。需要以 GNUMON 啟動遊戲；在此之前輸出 FPS 只能由 NGX 日誌估算。".into(),
+                tr("遊戲尚未建立 GNUMON 擷取通道（/dev/shm/gnumon_ring_PID）。需要以 GNUMON 啟動遊戲；在此之前輸出 FPS 只能由 NGX 日誌估算。").into(),
             ),
             GnumonState::NoData => (
                 Level::Warn,
-                format!("已連線但沒有收到 FPS 資料。{}", s.last()),
+                trf("已連線但沒有收到 FPS 資料。{0}", &[&s.last()]),
             ),
-            GnumonState::Ok => (Level::Ok, format!("正常。{}", s.last())),
+            GnumonState::Ok => (Level::Ok, trf("正常。{0}", &[&s.last()])),
         };
         Row {
+            id: "gnumon",
             label: "GNUMON",
             text,
             level,
@@ -402,32 +424,34 @@ impl Status {
 
     fn frames_row(&self) -> Row {
         let name = |o: Option<Origin>| match o {
-            Some(Origin::Ngx) => "NGX 日誌",
-            Some(Origin::Gnumon) => "GNUMON 擷取",
-            Some(Origin::NgxEstimate) => "NGX 日誌估算（非實測）",
-            None => "無資料",
+            Some(Origin::Ngx) => tr("NGX 日誌"),
+            Some(Origin::Gnumon) => tr("GNUMON 擷取"),
+            Some(Origin::NgxEstimate) => tr("NGX 日誌估算（非實測）"),
+            None => tr("無資料"),
         };
         let f = self.frames;
         if !f.shown || !self.sampling {
             return Row {
-                label: "目前影格來源",
+                id: "frames",
+                label: tr("目前影格來源"),
                 text: if f.shown {
-                    "面板未顯示，沒有即時數據。"
+                    tr("面板未顯示，沒有即時數據。")
                 } else {
-                    "FPS 項目未啟用，面板不顯示幀率。"
+                    tr("FPS 項目未啟用，面板不顯示幀率。")
                 }
                 .into(),
                 level: Level::Info,
             };
         }
-        let text = format!("原生：{}；輸出：{}", name(f.native), name(f.output));
+        let text = trf("原生：{0}；輸出：{1}", &[&name(f.native), &name(f.output)]);
         let level = if f.native.is_some() || f.output.is_some() {
             Level::Ok
         } else {
             Level::Warn
         };
         Row {
-            label: "目前影格來源",
+            id: "frames",
+            label: tr("目前影格來源"),
             text,
             level,
         }

@@ -22,9 +22,9 @@ ColumnLayout {
     }
 
     function detail(report) {
-        const parts = [report.game, (report.samples ?? 0) + " 筆"];
+        const parts = [report.game, page.session.tr("{0} 筆", [report.samples ?? 0])];
         if (report.truncated)
-            parts.push("已達筆數上限");
+            parts.push(page.session.tr("已達筆數上限"));
         return parts.filter(part => !!part).join(" · ");
     }
 
@@ -45,7 +45,7 @@ ColumnLayout {
                 HudControls.Label {
                     objectName: "recordState"
                     Layout.fillWidth: true
-                    text: page.session.recordUnknown ? "狀態未知" : page.session.recordSaving ? "正在儲存…" : page.current ? page.clock(page.current.elapsed_ms) : "未在錄製"
+                    text: page.session.recordUnknown ? page.session.tr("狀態未知") : page.session.recordSaving ? page.session.tr("正在儲存…") : page.current ? page.clock(page.current.elapsed_ms) : page.session.tr("未在錄製")
                     font.pixelSize: 22 * Theme.fontScale
                     font.weight: Font.DemiBold
                     elide: Text.ElideRight
@@ -61,7 +61,7 @@ ColumnLayout {
             }
             HudControls.Action {
                 objectName: "recordButton"
-                text: page.stoppable ? "停止" : "開始錄製"
+                text: page.stoppable ? page.session.tr("停止") : page.session.tr("開始錄製")
                 emphasis: page.stoppable ? 1 : 2
                 enabled: !page.session.recordBusy && !page.session.recordSaving
                 onClicked: page.session.recordCommand(page.stoppable ? "stop" : "start")
@@ -71,7 +71,7 @@ ColumnLayout {
 
     HudControls.Section {
         visible: !!page.last && !page.stoppable && !page.session.recordSaving
-        title: "上次錄製"
+        title: page.session.tr("上次錄製")
         HudControls.SettingRow {
             title: page.clock(page.last?.duration_ms)
             hint: [page.last?.error, page.last?.summary_error].filter(text => !!text).join("\n")
@@ -86,15 +86,15 @@ ColumnLayout {
         Repeater {
             model: [
                 {
-                    title: "平均原生 FPS",
+                    title: page.session.tr("平均原生 FPS"),
                     value: page.number(page.last?.native_fps?.mean_of_samples, "FPS")
                 },
                 {
-                    title: "平均輸出 FPS",
+                    title: page.session.tr("平均輸出 FPS"),
                     value: page.number(page.last?.output_fps?.mean_of_samples, "FPS")
                 },
                 {
-                    title: "影格時間 P95",
+                    title: page.session.tr("影格時間 P95"),
                     value: page.number(page.last?.frame_time?.p95_ms_approx, "ms")
                 }
             ]
@@ -113,7 +113,7 @@ ColumnLayout {
             visible: path !== ""
             title: path.slice(path.lastIndexOf("/") + 1)
             HudControls.Action {
-                text: "開啟資料夾"
+                text: page.session.tr("開啟資料夾")
                 onClicked: Qt.openUrlExternally("file://" + encodeURI(file.path.replace(/\/[^/]*$/, "")))
             }
         }

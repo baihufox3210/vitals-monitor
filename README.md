@@ -25,12 +25,13 @@
 - Configure metrics, placement, games, sources and CSS in the settings app or the DMS dashboard. Both offer the same settings.
 - Pick one of four HUD styles, from a full table to a single line.
 - Preview changes before applying them; reorder metrics by dragging their handles.
+- Use it in 繁體中文, 简体中文, English, 日本語, 한국어, Español, Français, Deutsch, Português (Brasil), Русский, Italiano, Polski, Türkçe or Tiếng Việt.
 
 Frame metrics depend on available NGX logs or GNUMON capture data. The Games page shows the tracked process, and the Sources page shows where frame data comes from and any problem with it.
 
 ## Requirements
 
-- Linux with a Wayland compositor that supports `wlr-layer-shell`, such as niri, Hyprland, Sway or KDE Plasma (tested on niri). GNOME does not support it, so the HUD cannot be shown there
+- Linux with a Wayland compositor that supports `wlr-layer-shell`, such as niri, Hyprland, Sway or KDE Plasma (tested on niri), or GNOME with Xwayland (see [GNOME](#gnome))
 - GTK 4 (4.14 or newer) and `gtk4-layer-shell` (installed automatically as package dependencies on Arch)
 - A current stable Rust toolchain and GTK 4 / `gtk4-layer-shell` development headers if building from source
 - NVIDIA GPU + driver for the NVML metrics (other metrics work without it)
@@ -93,7 +94,7 @@ install -Dm755 target/release/vitals-monitor ~/.local/bin/vitals-monitor
 install -Dm644 dms/vitals-monitor-overlay.service ~/.config/systemd/user/vitals-monitor-overlay.service
 
 mkdir -p ~/.config/dms/plugins/Vitals
-cp dms/Vitals/*.qml dms/Vitals/plugin.json ~/.config/dms/plugins/Vitals/
+cp -r dms/Vitals/*.qml dms/Vitals/plugin.json dms/Vitals/i18n ~/.config/dms/plugins/Vitals/
 
 systemctl --user daemon-reload
 systemctl --user enable vitals-monitor-overlay.service
@@ -129,7 +130,21 @@ Run `vitals-monitor`, or open it from the application menu. It has the same five
 
 The HUD normally runs as the `vitals-monitor-overlay.service` user unit, which needs `graphical-session.target`. Some compositors never reach that target when started directly, and some systems do not use systemd. Preview and Apply then start the HUD without the unit, and its messages go to `$XDG_RUNTIME_DIR/vitals-monitor-hud.log`. To have it at login on such a desktop, add `vitals-monitor --hud` to the compositor's own startup commands, for example `exec-once = vitals-monitor --hud` in Hyprland or `exec vitals-monitor --hud` in Sway. Everywhere else, use the start-at-login switch on the Appearance page.
 
+## GNOME
+
+GNOME has no layer-shell, so the HUD detects this and draws itself as an Xwayland override-redirect window instead. No extension is needed. It stays above fullscreen windows, takes no focus and lets clicks through. Differences from other desktops:
+
+- It appears on the monitor of the focused X11 window, such as a Wine or Proton game, and otherwise on the primary monitor.
+- Margins are measured from the edge of the monitor, not from below the top bar.
+- Hiding on hover is less reliable over native Wayland windows, because X11 cannot see the pointer there.
+- With fractional scaling the text may look less sharp, depending on how GNOME scales Xwayland.
+
+## Language
+
+The interface follows the system locale and falls back to English. Choose another under Appearance, or set `language` in the settings file to one of `zh_TW`, `zh_CN`, `en`, `ja`, `ko`, `es`, `fr`, `de`, `pt_BR`, `ru`, `it`, `pl`, `tr` or `vi`. It applies to the HUD, the settings app and the DMS dashboard. The translations are in `dms/Vitals/i18n/`, keyed by the Traditional Chinese text; corrections are welcome.
+
 ## Configuration
+
 
 Settings live in `$XDG_CONFIG_HOME/vitals-monitor/settings.json` (normally `~/.config/vitals-monitor/settings.json`). Use the settings app or the DMS dashboard to choose the target process, data sources and metrics. The default NGX log search targets Wuthering Waves; other games may require a custom source.
 
@@ -137,12 +152,12 @@ Choose the HUD's style on the Appearance page (`style` in the settings file):
 
 | Style | `style` | What it shows |
 | --- | --- | --- |
-| 標準 | `standard` | A table with the frame times below. The default |
-| 橫條 | `bars` | Frame rate and graph on top, then a usage bar per metric |
-| 單行 | `strip` | One line with the essentials: loads, temperatures and memory in use, without clocks, power or frame-time percentiles. Its width follows its content |
-| 經典 | `classic` | The same table with the title, colours and font of 0.5 and earlier |
+| Standard | `standard` | A table with the frame times below. The default |
+| Bars | `bars` | Frame rate and graph on top, then a usage bar per metric |
+| Strip | `strip` | One line with the essentials: loads, temperatures and memory in use, without clocks, power or frame-time percentiles. Its width follows its content |
+| Classic | `classic` | The same table with the title, colours and font of 0.5 and earlier |
 
-Metric order, metric fields and custom CSS apply to every style, and a game profile remembers its own. 橫條 and 單行 always put the frame rate and frame times first. The number of columns applies to 標準 and 經典.
+Metric order, metric fields and custom CSS apply to every style, and a game profile remembers its own. Bars and Strip always put the frame rate and frame times first. The number of columns applies to Standard and Classic.
 
 The module that writes the NGX log appends to it forever, about 40 MB per hour of play. Set a log limit in Sources (`timing_log_limit_mb`, at least 10) to have the HUD service cut a larger log down to its last 10 MB or so after the game. Older entries are lost. The default of 0 never changes the file. The log is only trimmed while no program has it open, and only if it is a frame timing log.
 

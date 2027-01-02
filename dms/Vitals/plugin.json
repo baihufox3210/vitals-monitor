@@ -1,7 +1,7 @@
 {
   "id": "vitalsMonitor",
   "name": "Vitals Monitor",
-  "description": "遊戲 FPS、影格時間與硬體狀態面板設定",
+  "description": "Set up the in-game overlay for FPS, frame times and hardware",
   "version": "0.1.1",
   "author": "baihufox3210",
   "icon": "monitoring",

@@ -4,6 +4,7 @@ use super::{
     session::{Last, Session},
     widgets::{self, label},
 };
+use crate::i18n::{tr, trf};
 use gtk::{Box as GtkBox, Orientation, gio, prelude::*};
 use std::rc::Rc;
 
@@ -14,9 +15,9 @@ fn clock(ms: u64) -> String {
 
 fn detail(game: Option<&str>, samples: u64, truncated: bool) -> String {
     let mut parts: Vec<String> = game.map(Into::into).into_iter().collect();
-    parts.push(format!("{samples} 筆"));
+    parts.push(trf("{0} 筆", &[&samples]));
     if truncated {
-        parts.push("已達筆數上限".into());
+        parts.push(tr("已達筆數上限").into());
     }
     parts.join(" · ")
 }
@@ -39,7 +40,7 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
     words.append(&state);
     words.append(&info);
     panel.append(&words);
-    let toggle = widgets::button("開始錄製", "primary");
+    let toggle = widgets::button(tr("開始錄製"), "primary");
     panel.append(&toggle);
     page.append(&panel);
 
@@ -56,7 +57,7 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
         });
     });
 
-    let last = widgets::section(&page, "上次錄製");
+    let last = widgets::section(&page, tr("上次錄製"));
     let value = |title: &str| {
         let value = label("", "value");
         widgets::row(&last, title, &value);
@@ -64,13 +65,13 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
     };
     let summary = label("", "muted");
     summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    let summary_row = widgets::row(&last, "遊戲", &summary);
-    let duration = value("長度");
-    let native = value("平均原生 FPS");
-    let output = value("平均輸出 FPS");
-    let p95 = value("影格時間 P95");
-    let folder = widgets::button("開啟資料夾", "tinted");
-    let file_row = widgets::row(&last, "檔案", &folder);
+    let summary_row = widgets::row(&last, tr("遊戲"), &summary);
+    let duration = value(tr("長度"));
+    let native = value(tr("平均原生 FPS"));
+    let output = value(tr("平均輸出 FPS"));
+    let p95 = value(tr("影格時間 P95"));
+    let folder = widgets::button(tr("開啟資料夾"), "tinted");
+    let file_row = widgets::row(&last, tr("檔案"), &folder);
     file_row.copyable();
     let owner = Rc::clone(session);
     folder.connect_clicked(move |folder| {
@@ -84,7 +85,7 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
             move |result| {
                 if let Err(error) = result {
                     *owner.recording_notice.borrow_mut() =
-                        format!("無法開啟資料夾：{}", error.message());
+                        trf("無法開啟資料夾：{0}", &[&error.message()]);
                     owner.notify();
                 }
             },
@@ -112,10 +113,10 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
         let saving = recording.is_some_and(|r| r.saving);
         let stoppable = recording.is_none_or(|r| r.active);
         state.set_text(&match (recording, current) {
-            (None, _) => "狀態未知".into(),
+            (None, _) => tr("狀態未知").into(),
             (_, Some(current)) => clock(current.elapsed_ms),
-            _ if saving => "正在儲存…".into(),
-            _ => "未在錄製".into(),
+            _ if saving => tr("正在儲存…").into(),
+            _ => tr("未在錄製").into(),
         });
         let notice = session.recording_notice.borrow();
         let problem = Some(notice.as_str())
@@ -125,10 +126,14 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
         let text = match (problem, current) {
             (Some(problem), _) => problem.into(),
             (None, Some(now)) => detail(now.game.as_deref(), now.samples, now.truncated),
-            _ => "每秒記錄一次目前遊戲的 FPS 與影格時間，遊戲結束時自動停止。".into(),
+            _ => tr("每秒記錄一次目前遊戲的 FPS 與影格時間，遊戲結束時自動停止。").into(),
         };
         widgets::set_message(&info, &text, problem.is_some());
-        toggle.set_label(if stoppable { "停止" } else { "開始錄製" });
+        toggle.set_label(if stoppable {
+            tr("停止")
+        } else {
+            tr("開始錄製")
+        });
         toggle.set_sensitive(!saving && !session.recording_busy.get());
         let last = recording
             .and_then(|r| r.last.as_ref())

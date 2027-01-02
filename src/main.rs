@@ -4,6 +4,7 @@ mod font;
 mod frames;
 mod gnumon;
 mod hover;
+mod i18n;
 mod overlay;
 mod profiles;
 mod readout;
@@ -13,6 +14,7 @@ mod settings;
 mod status;
 mod system;
 mod trim;
+mod xoverlay;
 mod xpointer;
 
 use gtk::{Application, prelude::*};
@@ -39,6 +41,7 @@ fn software_rendering() {
 }
 
 fn main() {
+    config::use_saved_language();
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     if command.as_deref().is_some_and(|arg| arg == "--sample") {
@@ -81,6 +84,7 @@ fn main() {
         Some("--profiles") => std::process::exit(profiles::run(args)),
         Some("--hud") => {
             software_rendering();
+            xoverlay::choose_backend();
             font::load();
             std::process::exit(dms::run(&["vitals-monitor".into(), "serve".into()]))
         }

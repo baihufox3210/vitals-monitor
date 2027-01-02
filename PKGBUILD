@@ -9,6 +9,7 @@ license=('MIT' 'OFL-1.1')
 depends=('gtk4' 'gtk4-layer-shell' 'systemd')
 makedepends=('git' 'rust' 'pkgconf')
 optdepends=('nvidia-utils: NVIDIA GPU and VRAM metrics'
+            'xorg-xwayland: the HUD on GNOME'
             'dms-shell: DMS dashboard integration')
 provides=('vitals-monitor')
 conflicts=('vitals-monitor')
@@ -48,6 +49,7 @@ package() {
 
   install -dm755 "$pkgdir/etc/xdg/quickshell/dms-plugins/Vitals"
   install -m644 dms/Vitals/*.qml dms/Vitals/plugin.json "$pkgdir/etc/xdg/quickshell/dms-plugins/Vitals/"
+  install -Dm644 -t "$pkgdir/etc/xdg/quickshell/dms-plugins/Vitals/i18n" dms/Vitals/i18n/*.json
   grep -Fq 'Quickshell.env("HOME") + "/.local/bin/vitals-monitor"' "$pkgdir/etc/xdg/quickshell/dms-plugins/Vitals/HudSession.qml"
-  sed -i 's|Quickshell.env("HOME") + "/.local/bin/vitals-monitor"|"/usr/bin/vitals-monitor"|; s|~/.local/bin/vitals-monitor|/usr/bin/vitals-monitor|' "$pkgdir/etc/xdg/quickshell/dms-plugins/Vitals/HudSession.qml"
+  sed -i 's|Quickshell.env("HOME") + "/.local/bin/vitals-monitor"|"/usr/bin/vitals-monitor"|' "$pkgdir/etc/xdg/quickshell/dms-plugins/Vitals/HudSession.qml"
 }
