@@ -16,48 +16,48 @@ Item {
             vram: "VRAM",
             cpu: "CPU",
             ram: "RAM",
-            game_proc: "遊戲程序",
-            disk: "磁碟 / NVMe",
-            network: "網路流量",
+            game_proc: metrics.session.tr("遊戲程序"),
+            disk: metrics.session.tr("磁碟 / NVMe"),
+            network: metrics.session.tr("網路流量"),
             fps: "FPS",
-            frame_stats: "影格穩定度",
-            dlss: "DLSS / 插幀",
-            frame_time: "影格時間"
+            frame_stats: metrics.session.tr("影格穩定度"),
+            dlss: metrics.session.tr("DLSS / 插幀"),
+            frame_time: metrics.session.tr("影格時間")
         })
     readonly property var fieldNames: ({
-            "gpu.util": "使用率",
-            "gpu.temp": "溫度",
-            "gpu.clock": "核心時脈",
-            "gpu.power": "功耗",
-            "gpu.fan": "風扇轉速",
-            "vram.used": "已用 / 總容量",
-            "vram.clock": "記憶體時脈",
-            "cpu.usage": "使用率",
-            "cpu.temp": "溫度",
-            "cpu.clock": "最高時脈",
-            "ram.used": "已用 / 總容量",
-            "ram.swap": "Swap 用量",
-            "game_proc.cpu": "遊戲 CPU%",
-            "game_proc.ram": "遊戲記憶體",
-            "game_proc.threads": "執行緒數",
-            "game_proc.uptime": "運行時間",
-            "disk.read": "讀取速率",
-            "disk.write": "寫入速率",
-            "disk.temp": "NVMe 溫度",
-            "network.rx": "下載速率",
-            "network.tx": "上傳速率",
-            "fps.native": "原生 FPS",
-            "fps.output": "輸出 FPS",
-            "frame_stats.p50": "P50 中位數",
-            "frame_stats.p95": "P95 幀率",
-            "frame_stats.low": "低點 FPS",
-            "dlss.sr": "SR 耗時",
-            "dlss.fg": "FG 耗時與倍率",
-            "dlss.res": "解析度縮放",
-            "frame_time.avg": "平均影格時間",
-            "frame_time.graph": "30 秒波形圖",
-            "frame_time.p95": "P95 時間",
-            "frame_time.peak": "尖峰時間"
+            "gpu.util": metrics.session.tr("使用率"),
+            "gpu.temp": metrics.session.tr("溫度"),
+            "gpu.clock": metrics.session.tr("核心時脈"),
+            "gpu.power": metrics.session.tr("功耗"),
+            "gpu.fan": metrics.session.tr("風扇轉速"),
+            "vram.used": metrics.session.tr("已用 / 總容量"),
+            "vram.clock": metrics.session.tr("記憶體時脈"),
+            "cpu.usage": metrics.session.tr("使用率"),
+            "cpu.temp": metrics.session.tr("溫度"),
+            "cpu.clock": metrics.session.tr("最高時脈"),
+            "ram.used": metrics.session.tr("已用 / 總容量"),
+            "ram.swap": metrics.session.tr("Swap 用量"),
+            "game_proc.cpu": metrics.session.tr("遊戲 CPU%"),
+            "game_proc.ram": metrics.session.tr("遊戲記憶體"),
+            "game_proc.threads": metrics.session.tr("執行緒數"),
+            "game_proc.uptime": metrics.session.tr("運行時間"),
+            "disk.read": metrics.session.tr("讀取速率"),
+            "disk.write": metrics.session.tr("寫入速率"),
+            "disk.temp": metrics.session.tr("NVMe 溫度"),
+            "network.rx": metrics.session.tr("下載速率"),
+            "network.tx": metrics.session.tr("上傳速率"),
+            "fps.native": metrics.session.tr("原生 FPS"),
+            "fps.output": metrics.session.tr("輸出 FPS"),
+            "frame_stats.p50": metrics.session.tr("P50 中位數"),
+            "frame_stats.p95": metrics.session.tr("P95 幀率"),
+            "frame_stats.low": metrics.session.tr("低點 FPS"),
+            "dlss.sr": metrics.session.tr("SR 耗時"),
+            "dlss.fg": metrics.session.tr("FG 耗時與倍率"),
+            "dlss.res": metrics.session.tr("解析度縮放"),
+            "frame_time.avg": metrics.session.tr("平均影格時間"),
+            "frame_time.graph": metrics.session.tr("30 秒波形圖"),
+            "frame_time.p95": metrics.session.tr("P95 時間"),
+            "frame_time.peak": metrics.session.tr("尖峰時間")
         })
     property int dragFrom: -1
     property int dropSlot: -1
@@ -141,8 +141,8 @@ Item {
                         Layout.preferredHeight: 36
                         activeFocusOnTab: true
                         Accessible.role: Accessible.Button
-                        Accessible.name: "排序：" + row.label
-                        Accessible.description: "拖曳，或按上、下鍵調整順序"
+                        Accessible.name: metrics.session.tr("排序：{0}", [row.label])
+                        Accessible.description: metrics.session.tr("拖曳，或按上、下鍵調整順序")
                         Keys.onUpPressed: {
                             metrics.session.moveMetric(row.index, row.index - 1);
                             if (row.index > 0)
@@ -202,7 +202,7 @@ Item {
                             verticalAlignment: Text.AlignVCenter
                             elide: Text.ElideRight
                         }
-                        Accessible.description: row.detailsOpen ? "收合細項" : "展開細項"
+                        Accessible.description: row.detailsOpen ? metrics.session.tr("收合細項") : metrics.session.tr("展開細項")
                         rightPadding: row.hasDetails ? 29 : 12
                         HudControls.Chevron {
                             anchors.right: parent.right
@@ -216,7 +216,7 @@ Item {
                     HudControls.Switch {
                         checked: row.tile.enabled
                         enabled: metrics.dragFrom < 0
-                        Accessible.name: "顯示 " + row.label
+                        Accessible.name: metrics.session.tr("顯示{0}", [row.label])
                         onToggled: metrics.session.updateMetric(row.index, -1, checked)
                     }
                 }

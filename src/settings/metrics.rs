@@ -5,6 +5,7 @@ use super::{
     widgets::{self, label},
 };
 use crate::config::Metric;
+use crate::i18n::{tr, trf};
 use gtk::{
     Align, Box as GtkBox, Button, CheckButton, FlowBox, Image, ListBox, ListBoxRow, Orientation,
     Revealer, accessible::Property, gdk, glib, prelude::*,
@@ -20,13 +21,13 @@ fn name(metric: Metric) -> &'static str {
         Metric::Vram => "VRAM",
         Metric::Cpu => "CPU",
         Metric::Ram => "RAM",
-        Metric::GameProc => "遊戲程序",
-        Metric::Disk => "磁碟 / NVMe",
-        Metric::Network => "網路流量",
+        Metric::GameProc => tr("遊戲程序"),
+        Metric::Disk => tr("磁碟 / NVMe"),
+        Metric::Network => tr("網路流量"),
         Metric::Fps => "FPS",
-        Metric::FrameStats => "影格穩定度",
-        Metric::Dlss => "DLSS / 插幀",
-        Metric::FrameTime => "影格時間",
+        Metric::FrameStats => tr("影格穩定度"),
+        Metric::Dlss => tr("DLSS / 插幀"),
+        Metric::FrameTime => tr("影格時間"),
     }
 }
 
@@ -35,7 +36,7 @@ fn field_name(metric: Metric, id: &str) -> &str {
         .field_defs()
         .iter()
         .find(|&&(key, _)| key == id)
-        .map_or(id, |&(_, name)| name)
+        .map_or(id, |&(_, name)| crate::i18n::tr(name))
 }
 
 pub fn build(session: &Rc<Session>) -> GtkBox {
@@ -134,7 +135,7 @@ fn tile_row(list: &ListBox, session: &Rc<Session>, index: usize) -> ListBoxRow {
     details.set_hexpand(true);
     details.set_valign(Align::Center);
     details.add_css_class("details");
-    details.update_property(&[Property::Label(&format!("{}細項", name(metric)))]);
+    details.update_property(&[Property::Label(&trf("{0}細項", &[&name(metric)]))]);
     content.append(&details);
 
     let fields = FlowBox::new();
@@ -202,7 +203,7 @@ fn tile_row(list: &ListBox, session: &Rc<Session>, index: usize) -> ListBoxRow {
 
     let owner = Rc::clone(session);
     let toggle = widgets::switch(
-        &format!("顯示{}", name(metric)),
+        &trf("顯示{0}", &[&name(metric)]),
         tile.enabled,
         move |active| {
             owner.edit(|config| config.tiles[index].enabled = active);
@@ -237,9 +238,9 @@ fn grip(metric: Metric) -> GtkBox {
     grip.set_focusable(true);
     grip.set_valign(Align::Center);
     grip.add_css_class("grip");
-    grip.set_tooltip_text(Some("拖曳重新排序，或聚焦後按上、下鍵"));
+    grip.set_tooltip_text(Some(tr("拖曳重新排序，或聚焦後按上、下鍵")));
     grip.set_cursor_from_name(Some("grab"));
-    grip.update_property(&[Property::Label(&format!("排序：{}", name(metric)))]);
+    grip.update_property(&[Property::Label(&trf("排序：{0}", &[&name(metric)]))]);
     // Drawn, because not every icon theme has a drag handle.
     let dots = gtk::DrawingArea::new();
     dots.set_content_width(16);

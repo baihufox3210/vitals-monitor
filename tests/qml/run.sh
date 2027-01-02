@@ -10,5 +10,5 @@ unset WAYLAND_DISPLAY DISPLAY
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 install -Dm755 mock-cli.py "$HOME/.local/bin/vitals-monitor"
 # Quickshell imports only modules within the config directory.
-cp shell.qml ../../dms/Vitals/HudSession.qml "$tmp/"
+cp -r shell.qml ../../dms/Vitals/HudSession.qml ../../dms/Vitals/i18n "$tmp/"
 timeout 15s qs --no-color -p "$tmp/shell.qml"

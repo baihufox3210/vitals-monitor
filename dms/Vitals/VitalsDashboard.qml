@@ -9,7 +9,7 @@ import qs.Modules.Plugins
 DashTabComponent {
     id: root
 
-    readonly property var sections: ["指標", "外觀", "遊戲", "資料來源", "錄製"]
+    readonly property var sections: [root.session.tr("指標"), root.session.tr("外觀"), root.session.tr("分頁|遊戲"), root.session.tr("資料來源"), root.session.tr("錄製")]
     property int page: 0
     property var collapsedMetrics: ({})
     readonly property int dragFrom: page === 0 ? (pageLoader?.item?.dragFrom ?? -1) : -1
@@ -64,7 +64,7 @@ DashTabComponent {
             }
             HudControls.Switch {
                 objectName: "hudSwitch"
-                Accessible.name: "啟用 Vitals Monitor"
+                Accessible.name: root.session.tr("啟用 Vitals Monitor")
                 enabled: !!root.session.draft && !root.session.busy && root.dragFrom < 0
                 checked: root.session.draft?.overlay ?? false
                 onToggled: root.session.patch("overlay", checked)
@@ -177,7 +177,7 @@ DashTabComponent {
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
-                    text: root.session.failed ? "無法載入設定" : "正在讀取 Vitals Monitor 設定…"
+                    text: root.session.failed ? root.session.tr("無法載入設定") : root.session.tr("正在讀取 Vitals Monitor 設定…")
                     font.weight: Font.DemiBold
                 }
                 HudControls.Label {
@@ -193,7 +193,7 @@ DashTabComponent {
                     emphasis: 1
                     Layout.alignment: Qt.AlignHCenter
                     visible: root.session.failed
-                    text: "重試"
+                    text: root.session.tr("重試")
                     onClicked: root.session.run("read")
                 }
             }
@@ -248,7 +248,7 @@ DashTabComponent {
                     objectName: "footerStatus"
                     Layout.fillWidth: true
                     Layout.leftMargin: 2
-                    text: root.session.busy ? "處理中…" : root.session.failed ? root.session.message : root.session.preview ? "預覽中" : root.session.dirty ? "有未套用的變更" : ""
+                    text: root.session.busy ? root.session.tr("處理中…") : root.session.failed ? root.session.message : root.session.preview ? root.session.tr("預覽中") : root.session.dirty ? root.session.tr("有未套用的變更") : ""
                     color: root.session.failed ? Theme.error : Theme.surfaceVariantText
                     wrapMode: Text.Wrap
                     maximumLineCount: 3
@@ -256,24 +256,24 @@ DashTabComponent {
                 }
                 HudControls.Action {
                     visible: root.session.dirty && root.session.failed
-                    text: "捨棄變更"
+                    text: root.session.tr("捨棄變更")
                     enabled: !root.session.busy
                     onClicked: root.session.run("read")
                 }
                 HudControls.Action {
                     visible: root.session.preview
-                    text: "關閉預覽"
+                    text: root.session.tr("關閉預覽")
                     enabled: !root.session.busy
                     onClicked: root.session.run("stop-preview")
                 }
                 HudControls.Action {
-                    text: root.session.preview ? "更新預覽" : "預覽"
+                    text: root.session.preview ? root.session.tr("更新預覽") : root.session.tr("預覽")
                     emphasis: 1
                     enabled: !root.session.busy
                     onClicked: root.session.run("preview")
                 }
                 HudControls.Action {
-                    text: "套用"
+                    text: root.session.tr("套用")
                     emphasis: root.session.dirty ? 2 : 1
                     enabled: !root.session.busy
                     onClicked: root.session.run("apply")

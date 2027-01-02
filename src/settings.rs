@@ -10,19 +10,20 @@ mod theme;
 mod widgets;
 
 use crate::config::Config;
+use crate::i18n::tr;
 use gtk::{
     Application, ApplicationWindow, Box as GtkBox, Button, Label, Orientation, ScrolledWindow,
     Stack, StackSwitcher, glib, prelude::*,
 };
 use session::Session;
-use std::{rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 use widgets::{button, clamp, label};
 
 type Page = fn(&Rc<Session>) -> GtkBox;
 const PAGES: [(&str, &str, Page); 5] = [
     ("metrics", "指標", metrics::build),
     ("appearance", "外觀", appearance::build),
-    ("games", "遊戲", games::build),
+    ("games", "分頁|遊戲", games::build),
     ("sources", "資料來源", sources::build),
     ("recording", "錄製", recording::build),
 ];
@@ -49,9 +50,12 @@ pub fn open(app: &Application) {
 fn load(app: &Application, window: &ApplicationWindow, titlebar: &gtk::HeaderBar) {
     match Config::load() {
         Ok(config) => {
+            crate::i18n::set(&config.language);
             let session = Session::new(config);
-            titlebar.pack_start(&master_switch(&session));
+            let master = master_switch(&session);
+            titlebar.pack_start(&master);
             window.set_child(Some(&editor(window, &session)));
+            translate_on_change(window, titlebar, &session, master);
             app.connect_shutdown(move |_| session.abandon_preview());
         }
         Err(error) => {
@@ -61,7 +65,7 @@ fn load(app: &Application, window: &ApplicationWindow, titlebar: &gtk::HeaderBar
             problem.add_css_class("page");
             problem.append(
                 &Label::builder()
-                    .label("無法載入設定")
+                    .label(tr("無法載入設定"))
                     .css_classes(["state"])
                     .build(),
             );
@@ -69,7 +73,7 @@ fn load(app: &Application, window: &ApplicationWindow, titlebar: &gtk::HeaderBar
             reason.set_wrap(true);
             reason.add_css_class("muted");
             problem.append(&reason);
-            let retry = button("重試", "tinted");
+            let retry = button(tr("重試"), "tinted");
             retry.set_halign(gtk::Align::Center);
             let (app, weak, titlebar) = (app.clone(), window.downgrade(), titlebar.clone());
             retry.connect_clicked(move |_| {
@@ -83,14 +87,54 @@ fn load(app: &Application, window: &ApplicationWindow, titlebar: &gtk::HeaderBar
     }
 }
 
+/// Every label is set once, so a newly saved language rebuilds the window around the session.
+fn translate_on_change(
+    window: &ApplicationWindow,
+    titlebar: &gtk::HeaderBar,
+    session: &Rc<Session>,
+    master: GtkBox,
+) {
+    let shown = RefCell::new(session.saved_language());
+    let master = RefCell::new(master);
+    let (window, titlebar) = (window.downgrade(), titlebar.downgrade());
+    session.watch(move |session| {
+        let language = session.saved_language();
+        if *shown.borrow() == language {
+            return;
+        }
+        shown.replace(language.clone());
+        crate::i18n::set(&language);
+        let (window, titlebar) = (window.clone(), titlebar.clone());
+        let (session, old) = (Rc::clone(session), master.borrow().clone());
+        // Not from within the session's own notification.
+        glib::idle_add_local_once(move || {
+            let (Some(window), Some(titlebar)) = (window.upgrade(), titlebar.upgrade()) else {
+                return;
+            };
+            titlebar.remove(&old);
+            session.unwatch();
+            let master = master_switch(&session);
+            titlebar.pack_start(&master);
+            window.set_child(Some(&editor(&window, &session)));
+            translate_on_change(&window, &titlebar, &session, master);
+            session.notify();
+            session.poll();
+        });
+    });
+}
+
 fn master_switch(session: &Rc<Session>) -> GtkBox {
     let group = GtkBox::new(Orientation::Horizontal, 8);
     group.add_css_class("master");
-    group.append(&label("遊戲內面板", "title"));
+    group.append(&label(tr("遊戲內面板"), "title"));
     let owner = Rc::clone(session);
-    let toggle = widgets::switch("啟用遊戲內面板", session.draft().overlay, move |on| {
-        owner.edit(|config| config.overlay = on);
-    });
+    let toggle = widgets::switch(
+        tr("啟用遊戲內面板"),
+        session.draft().overlay,
+        move |on| {
+            owner.edit(|config| config.overlay = on);
+        },
+    );
     group.append(&toggle);
     // Discarding the draft or another editor's change can move it.
     session.watch(move |session| {
@@ -110,7 +154,7 @@ fn editor(window: &ApplicationWindow, session: &Rc<Session>) -> GtkBox {
     let views = PAGES.map(|(name, title, _)| {
         let scroll = ScrolledWindow::new();
         scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        stack.add_titled(&scroll, Some(name), title);
+        stack.add_titled(&scroll, Some(name), tr(title));
         scroll
     });
     session.build_pages(move |session| {
@@ -124,6 +168,17 @@ fn editor(window: &ApplicationWindow, session: &Rc<Session>) -> GtkBox {
                     scroll.vadjustment().set_value(position);
                 }
             });
+        }
+    });
+
+    let shown = session.page.borrow().clone();
+    if !shown.is_empty() {
+        stack.set_visible_child_name(&shown);
+    }
+    let owner = Rc::clone(session);
+    stack.connect_visible_child_name_notify(move |stack| {
+        if let Some(name) = stack.visible_child_name() {
+            owner.page.replace(name.into());
         }
     });
 
@@ -164,28 +219,28 @@ fn footer(session: &Rc<Session>, stack: &Stack) -> GtkBox {
         bar.append(&button);
         button
     };
-    let discard = button("捨棄變更", "quiet");
+    let discard = button(tr("捨棄變更"), "quiet");
     let owner = Rc::clone(session);
     discard.connect_clicked(move |_| owner.discard());
     bar.append(&discard);
-    let close = button("關閉預覽", "quiet");
+    let close = button(tr("關閉預覽"), "quiet");
     let owner = Rc::clone(session);
     close.connect_clicked(move |_| owner.stop_preview());
     bar.append(&close);
-    let preview = action("預覽", "tinted", Session::preview);
-    let apply = action("套用", "primary", Session::apply);
+    let preview = action(tr("預覽"), "tinted", Session::preview);
+    let apply = action(tr("套用"), "primary", Session::apply);
 
     session.watch(move |session| {
         let (busy, dirty) = (session.busy(), session.dirty());
         let notice = session.notice();
         let failed = notice.as_ref().is_some_and(|(_, failed)| *failed);
         let text = match &notice {
-            _ if busy => "處理中…",
+            _ if busy => tr("處理中…"),
             Some((text, _)) => text,
-            None if session.previewing() && dirty => "預覽中，尚未儲存",
-            None if session.previewing() => "預覽中",
-            None if dirty => "有未套用的變更",
-            None if session.stopped() => "面板已啟用，但尚未執行",
+            None if session.previewing() && dirty => tr("預覽中，尚未儲存"),
+            None if session.previewing() => tr("預覽中"),
+            None if dirty => tr("有未套用的變更"),
+            None if session.stopped() => tr("面板已啟用，但尚未執行"),
             None => "",
         };
         status.set_text(text);
@@ -195,14 +250,14 @@ fn footer(session: &Rc<Session>, stack: &Stack) -> GtkBox {
         close.set_visible(session.previewing());
         close.set_sensitive(!busy);
         preview.set_label(if session.previewing() {
-            "更新預覽"
+            tr("更新預覽")
         } else {
-            "預覽"
+            tr("預覽")
         });
         preview.set_sensitive(!busy);
         // Applying starts the service, so with nothing to save that is what is left to do.
         let start = session.stopped() && !dirty;
-        apply.set_label(if start { "啟動" } else { "套用" });
+        apply.set_label(if start { tr("啟動") } else { tr("套用") });
         apply.set_sensitive(!busy && (dirty || start));
     });
     clamp(&bar)

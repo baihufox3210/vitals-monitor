@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::{
     config::{Config, Patch},
     overlay::Overlay,
@@ -42,7 +43,7 @@ impl Previews {
     fn admit(&self, token: Option<&str>) -> Result<(), String> {
         match token {
             Some(t) if self.cancelled.iter().any(|c| c == t) => {
-                Err("此預覽已關閉，忽略逾時的預覽要求".into())
+                Err(tr("此預覽已關閉，忽略逾時的預覽要求").into())
             }
             _ => Ok(()),
         }
@@ -84,7 +85,7 @@ impl Previews {
 fn token(arg: Option<&str>) -> Result<Option<&str>, String> {
     match arg.filter(|t| !t.is_empty()) {
         Some(t) if t.len() > TOKEN_LIMIT || t.chars().any(char::is_control) => {
-            Err("預覽識別碼無效".into())
+            Err(tr("預覽識別碼無效").into())
         }
         other => Ok(other),
     }
@@ -103,10 +104,11 @@ struct Session {
 
 impl Session {
     fn new(app: &Application) -> Result<Self, String> {
-        let display = gdk::Display::default().ok_or("無法連線到 Wayland 桌面")?;
+        let display = gdk::Display::default().ok_or(tr("無法連線到 Wayland 桌面"))?;
         let base = provider(include_str!("theme.css"))?;
         gtk::style_context_add_provider_for_display(&display, &base, 600);
         let applied = Config::load().map_err(|e| e.to_string())?;
+        crate::i18n::set(&applied.language);
         let hud = Overlay::new(app, applied.clone()).map_err(str::to_string)?;
         let mut session = Self {
             hud,
@@ -156,11 +158,11 @@ impl Session {
                 if preview {
                     self.previews.admit(owner)?;
                 }
-                let patch = patch(arg(0).ok_or("缺少設定資料")?)?;
+                let patch = patch(arg(0).ok_or(tr("缺少設定資料"))?)?;
                 // Validate against the file as it is now, so nothing is saved if it cannot apply.
                 let merged = Config::preview(&patch).map_err(|e| e.to_string())?;
                 if !merged.auto_detect && merged.target.trim().is_empty() {
-                    return Err("請輸入遊戲執行檔名稱".into());
+                    return Err(tr("請輸入遊戲執行檔名稱").into());
                 }
                 if patch.contains_key("css") {
                     provider(&merged.css)?;
@@ -169,7 +171,8 @@ impl Session {
                     self.previews.begin(owner);
                     merged
                 } else {
-                    let saved = Config::update(&patch).map_err(|e| format!("無法儲存設定：{e}"))?;
+                    let saved =
+                        Config::update(&patch).map_err(|e| trf("無法儲存設定：{0}", &[&e]))?;
                     self.applied = saved.clone();
                     self.previews.applied();
                     saved
@@ -209,7 +212,7 @@ impl Session {
                 self.set_style(css, &text);
                 Overlay::set_preview(&self.hud, false, self.applied.clone());
             }
-            _ => return Err("未知的 Vitals Monitor 操作".into()),
+            _ => return Err(tr("未知的 Vitals Monitor 操作").into()),
         }
         Ok(None)
     }
@@ -225,7 +228,7 @@ fn report(report: &RecordingReport) -> Result<Option<String>, String> {
 fn patch(text: &str) -> Result<Patch, String> {
     match serde_json::from_str::<serde_json::Value>(text) {
         Ok(serde_json::Value::Object(map)) => Ok(map),
-        Ok(_) => Err("設定資料必須是 JSON 物件".into()),
+        Ok(_) => Err(tr("設定資料必須是 JSON 物件").into()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -254,7 +257,7 @@ pub fn stylesheet(text: &str) -> Result<CssProvider, String> {
 }
 
 fn provider(text: &str) -> Result<CssProvider, String> {
-    stylesheet(text).map_err(|e| format!("CSS 語法有誤：{e}"))
+    stylesheet(text).map_err(|e| trf("CSS 語法有誤：{0}", &[&e]))
 }
 
 /// What a client may rely on. Clients that see no list assume the original protocol, in which every
@@ -270,7 +273,10 @@ const CAPABILITIES: &[&str] = &[
 
 pub fn read_config() -> i32 {
     let document = Config::load().and_then(|config| {
+        // What "follow the system" means here, for a client that cannot tell by itself.
+        let system = crate::i18n::resolve("");
         let mut value = serde_json::to_value(config)?;
+        value["system_language"] = system.into();
         value["capabilities"] = CAPABILITIES.into();
         serde_json::to_string(&value).map_err(Into::into)
     });
@@ -280,7 +286,7 @@ pub fn read_config() -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("無法讀取設定：{e}");
+            eprintln!("{}", trf("無法讀取設定：{0}", &[&e]));
             1
         }
     }
@@ -343,16 +349,16 @@ pub fn run(args: &[String]) -> i32 {
         let result = (|| {
             let mut state = state.borrow_mut();
             if state.is_none() && argument(1) == Some("control") {
-                return Err("面板服務未回應，請確認服務狀態後重試。".into());
+                return Err(tr("面板服務未回應，請確認服務狀態後重試。").into());
             }
             if state.is_none() {
                 *state = Some(Session::new(app)?);
             }
             if argument(1) == Some("control") {
-                return state
-                    .as_mut()
-                    .expect("initialized session")
-                    .update(argument(2).ok_or("缺少操作")?, &[argument(3), argument(4)]);
+                return state.as_mut().expect("initialized session").update(
+                    argument(2).ok_or(tr("缺少操作"))?,
+                    &[argument(3), argument(4)],
+                );
             }
             Ok::<_, String>(None)
         })();

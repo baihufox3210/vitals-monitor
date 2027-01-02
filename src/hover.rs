@@ -434,6 +434,11 @@ impl Hover {
     /// relative to the HUD is reported. One requested far beyond the top left corner ends up in
     /// that corner. It never gets any content, so nothing appears on the screen.
     fn locate(self: &Rc<Self>) {
+        // An X11 window knows where it is, and reports it through `placed`.
+        if crate::xoverlay::active() {
+            self.watch();
+            return;
+        }
         self.close_popup();
         let Some(parent) = self.window.upgrade().and_then(|window| window.surface()) else {
             return;
@@ -472,6 +477,13 @@ impl Hover {
         });
         popup.present(1, 1, &layout);
         *self.popup.borrow_mut() = Some(surface);
+    }
+
+    /// The X11 HUD was put at `origin` on its output.
+    pub fn placed(&self, origin: (i32, i32)) {
+        if self.origin.replace(Some(origin)) != Some(origin) {
+            self.watch();
+        }
     }
 
     /// Tells the watcher where the body is now, if that is known.

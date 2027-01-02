@@ -1,5 +1,6 @@
 //! Building blocks shared by the settings pages.
 
+use crate::i18n::tr;
 use gtk::{
     Box as GtkBox, Button, Entry, Label, Orientation, SpinButton, Switch, accessible::Property,
     glib, prelude::*,
@@ -133,7 +134,7 @@ pub fn confirm_button(text: &'static str, action: impl Fn() + 'static) -> Button
         let press = PRESSES.get().wrapping_add(1).max(1);
         PRESSES.set(press);
         armed.set(press);
-        button.set_label("確定？");
+        button.set_label(tr("確定？"));
         button.add_css_class("armed");
         let (weak, armed) = (button.downgrade(), Rc::clone(&armed));
         glib::timeout_add_local_once(Duration::from_secs(3), move || {

@@ -1,3 +1,5 @@
+use crate::i18n::{tr, trf};
+use crate::xoverlay::{self, Placement, XOverlay};
 use crate::{
     config::{Config, Metric, Style, Tile},
     frames::{self, FrameTail, Frames, Game, GameProbe},
@@ -45,6 +47,8 @@ struct Layout {
     corner: u32,
     // A stylesheet change can shrink the HUD, which needs the resize that `rebuild` requests.
     css: String,
+    // Labels are written when the body is built.
+    language: String,
 }
 
 impl Layout {
@@ -58,6 +62,7 @@ impl Layout {
             y: config.y,
             corner: config.corner,
             css: config.css.clone(),
+            language: config.language.clone(),
         }
     }
 }
@@ -101,6 +106,8 @@ impl Search {
 
 pub struct Overlay {
     window: Window,
+    /// Places the window where there is no layer-shell.
+    xoverlay: Option<Rc<XOverlay>>,
     content: gtk::Box,
     readouts: HashMap<Metric, Readout>,
     graph: Option<DrawingArea>,
@@ -153,11 +160,12 @@ const TRIM_CHECK: Duration = Duration::from_secs(60);
 
 impl Overlay {
     pub fn new(app: &Application, config: Config) -> Result<Rc<RefCell<Self>>, &'static str> {
-        // The protocol places this surface above fullscreen windows without taking keyboard focus.
-        if !gtk4_layer_shell::is_supported() {
-            return Err(
-                "遊戲內面板需要支援 layer-shell 的 Wayland 桌面，例如 niri、Hyprland、Sway 或 KDE Plasma。",
-            );
+        // On X11 an override-redirect window stands in for the layer surface; see `xoverlay`.
+        let x11 = xoverlay::active();
+        if !x11 && !gtk4_layer_shell::is_supported() {
+            return Err(tr(
+                "遊戲內面板需要支援 layer-shell 的 Wayland 桌面（例如 niri、Hyprland、Sway 或 KDE Plasma），或提供 XWayland 的桌面（例如 GNOME）。",
+            ));
         }
         let window = Window::new();
         window.set_application(Some(app));
@@ -165,11 +173,14 @@ impl Overlay {
         window.set_decorated(false);
         window.set_focusable(false);
         window.add_css_class("hud-surface");
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        window.set_exclusive_zone(0);
-        // The HUD never takes keyboard focus, whatever the compositor's default for layer surfaces.
-        window.set_keyboard_mode(KeyboardMode::None);
+        if !x11 {
+            // The protocol places this surface above fullscreen windows without taking focus.
+            window.init_layer_shell();
+            window.set_layer(Layer::Overlay);
+            window.set_exclusive_zone(0);
+            // The HUD never takes keyboard focus, whatever the compositor's default for layers.
+            window.set_keyboard_mode(KeyboardMode::None);
+        }
         let content = gtk::Box::new(Orientation::Vertical, 0);
         content.add_css_class("hud");
         // At zero opacity the body renders nothing, so GTK would skip the buffer commit and the
@@ -187,8 +198,21 @@ impl Overlay {
         surface_root.set_measure_overlay(&content, true);
         window.set_child(Some(&surface_root));
         let hover = Hover::attach(&window, &content, config.hover_hide);
+        let xoverlay = if x11 {
+            let xoverlay = XOverlay::attach(&window).ok_or(tr("無法建立 XWayland 面板視窗。"))?;
+            let weak = Rc::downgrade(&hover);
+            xoverlay.on_placed(move |origin| {
+                if let Some(hover) = weak.upgrade() {
+                    hover.placed(origin);
+                }
+            });
+            Some(xoverlay)
+        } else {
+            None
+        };
         let overlay = Rc::new(RefCell::new(Self {
             window,
+            xoverlay,
             content,
             readouts: HashMap::new(),
             graph: None,
@@ -283,17 +307,17 @@ impl Overlay {
         {
             let mut hud = this.borrow_mut();
             if hud.recorder.is_active() {
-                return Err("已在錄製中".into());
+                return Err(tr("已在錄製中").into());
             }
             if hud.preview {
-                return Err("預覽中無法錄製，請先關閉預覽".into());
+                return Err(tr("預覽中無法錄製，請先關閉預覽").into());
             }
             if hud.saving() {
-                return Err("正在儲存上次錄製，請稍後再試".into());
+                return Err(tr("正在儲存上次錄製，請稍後再試").into());
             }
             hud.detect_now();
             let Some(game) = hud.game.clone() else {
-                return Err("找不到遊戲程序，無法開始錄製。請先啟動遊戲。".into());
+                return Err(tr("找不到遊戲程序，無法開始錄製。請先啟動遊戲。").into());
             };
             // Rows already in the log are history: read them unkept before collection begins.
             hud.reset_tail();
@@ -309,7 +333,7 @@ impl Overlay {
             });
             if let Err(e) = started {
                 hud.tail.collect_raw(false);
-                return Err(format!("無法開始錄製：{e}"));
+                return Err(trf("無法開始錄製：{0}", &[&e]));
             }
             hud.ensure_sampler(this);
         }
@@ -399,6 +423,7 @@ impl Overlay {
             self.gnumon.stop();
         }
         self.system.configure(&config);
+        crate::i18n::set(&config.language);
         let layout = Layout::of(&config);
         self.config = config;
         self.last_system = None;
@@ -757,19 +782,27 @@ impl Overlay {
         });
         let right = self.config.corner % 2 == 1;
         let bottom = self.config.corner >= 2;
-        // Anchor only the two perpendicular corner edges so the SHM surface matches the HUD size.
-        self.window.set_anchor(Edge::Left, !right);
-        self.window.set_anchor(Edge::Right, right);
-        self.window.set_anchor(Edge::Top, !bottom);
-        self.window.set_anchor(Edge::Bottom, bottom);
-        self.window
-            .set_margin(Edge::Left, if right { 0 } else { self.config.x });
-        self.window
-            .set_margin(Edge::Right, if right { self.config.x } else { 0 });
-        self.window
-            .set_margin(Edge::Top, if bottom { 0 } else { self.config.y });
-        self.window
-            .set_margin(Edge::Bottom, if bottom { self.config.y } else { 0 });
+        if let Some(xoverlay) = &self.xoverlay {
+            xoverlay.set_placement(Placement {
+                corner: self.config.corner,
+                x: self.config.x,
+                y: self.config.y,
+            });
+        } else {
+            // Anchor only the two perpendicular corner edges so the SHM surface matches the HUD size.
+            self.window.set_anchor(Edge::Left, !right);
+            self.window.set_anchor(Edge::Right, right);
+            self.window.set_anchor(Edge::Top, !bottom);
+            self.window.set_anchor(Edge::Bottom, bottom);
+            self.window
+                .set_margin(Edge::Left, if right { 0 } else { self.config.x });
+            self.window
+                .set_margin(Edge::Right, if right { self.config.x } else { 0 });
+            self.window
+                .set_margin(Edge::Top, if bottom { 0 } else { self.config.y });
+            self.window
+                .set_margin(Edge::Bottom, if bottom { self.config.y } else { 0 });
+        }
         self.content.set_halign(if right {
             gtk::Align::End
         } else {
@@ -884,7 +917,7 @@ impl Overlay {
         let graph = chart(Rc::clone(&self.history), 30, false);
         let stack = gtk::Overlay::new();
         stack.set_child(Some(&graph));
-        let waiting = hud_label("等待影格資料", "frame-waiting", 0.5);
+        let waiting = hud_label(tr("等待影格資料"), "frame-waiting", 0.5);
         waiting.set_can_target(false);
         stack.add_overlay(&waiting);
         panel.append(&stack);
@@ -1114,9 +1147,9 @@ impl Overlay {
                     _ => "",
                 };
                 let text = match (want_native, want_output) {
-                    (true, true) if !table => format!("{left}{unit}  輸出 {right}"),
+                    (true, true) if !table => trf("{0}{1}  輸出 {2}", &[&left, &unit, &right]),
                     (true, false) if !table => format!("{left}{unit}"),
-                    (false, true) if !table => format!("輸出 {right}"),
+                    (false, true) if !table => trf("輸出 {0}", &[&right]),
                     (true, true) => format!("{left} / {right}"),
                     (true, false) => left,
                     (false, true) => right,
@@ -1230,7 +1263,7 @@ impl Overlay {
                     let mut history = self.history.borrow_mut();
                     let updated = advance(&mut history, frames, Instant::now());
                     if let Some((Some(scale), _)) = &self.frame_caption {
-                        let span = if table { "30s" } else { "30 秒" };
+                        let span = if table { "30s" } else { tr("30 秒") };
                         set(
                             scale,
                             &format!("{span}   0–{:.0} ms", chart_scale(&history, classic)),
@@ -1249,7 +1282,7 @@ impl Overlay {
                     let want_peak = self.config.wants_field(Metric::FrameTime, "peak");
                     let p95 = frames.and_then(|f| f.p95_ms);
                     let high = frames.and_then(|f| f.peak_ms);
-                    let most = if table { "PEAK" } else { "最高" };
+                    let most = if table { "PEAK" } else { tr("最高") };
                     let caption = match (want_p95, want_peak, p95, high) {
                         (true, true, Some(p), Some(h)) => format!("P95 {p:.1}  {most} {h:.1} ms"),
                         (_, true, _, Some(h)) => format!("{most}  {h:.2} ms"),

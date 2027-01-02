@@ -49,9 +49,10 @@ QtObject {
     component ConfirmAction: Action {
         id: confirm
         required property string title
+        required property string confirmText
         property bool armed: false
         signal confirmed
-        text: armed ? "確定？" : title
+        text: armed ? confirmText : title
         emphasis: armed ? 1 : 0
         onClicked: {
             if (armed)
@@ -258,6 +259,8 @@ QtObject {
         id: select
         required property string title
         required property var options
+        required property string collapseText
+        required property string expandText
         property string value: ""
         property bool open: false
         readonly property var current: options.find(option => option.id === value)
@@ -274,8 +277,8 @@ QtObject {
                 text: select.current?.label ?? ""
                 rightPadding: 30
                 expandedTint: true
-                Accessible.name: select.title + "：" + text
-                Accessible.description: select.open ? "收合選項" : "展開選項"
+                Accessible.name: select.title + ": " + text
+                Accessible.description: select.open ? select.collapseText : select.expandText
                 onClicked: select.open = !select.open
                 Chevron {
                     anchors.right: parent.right
@@ -423,7 +426,8 @@ QtObject {
             focused: numberInput.activeFocus
         }
         contentItem: TextInput {
-            text: numberInput.displayText
+            // Unlike `displayText`, this also follows a new `zeroText`.
+            text: numberInput.textFromValue(numberInput.value, numberInput.locale)
             validator: numberInput.validator
             readOnly: !numberInput.editable
             inputMethodHints: Qt.ImhFormattedNumbersOnly

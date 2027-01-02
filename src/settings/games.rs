@@ -4,6 +4,7 @@ use super::{
     session::Session,
     widgets::{self, Row, label},
 };
+use crate::i18n::{tr, trf};
 use crate::{
     config::{BlacklistEntry, Config},
     profiles::{Profile, ProfileStore},
@@ -15,8 +16,8 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
     let page = widgets::page();
     let config = session.draft();
 
-    let detection = widgets::section(&page, "偵測");
-    let title = "自動偵測遊戲";
+    let detection = widgets::section(&page, tr("偵測"));
+    let title = tr("自動偵測遊戲");
     let owner = Rc::clone(session);
     let auto = widgets::switch(title, config.auto_detect, move |on| {
         owner.edit(|config| config.auto_detect = on);
@@ -26,12 +27,12 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
     let target = widgets::entry(&config.target, "game.exe", move |text| {
         owner.edit(|config| config.target = text.trim().into());
     });
-    let target = widgets::row(&detection, "遊戲執行檔", &target);
+    let target = widgets::row(&detection, tr("遊戲執行檔"), &target);
     let current = label("", "value");
     current.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    let current_row = widgets::row(&detection, "目前遊戲", &current);
+    let current_row = widgets::row(&detection, tr("目前遊戲"), &current);
 
-    let excluded = widgets::section(&page, "排除的程式");
+    let excluded = widgets::section(&page, tr("排除的程式"));
     let excluded_group = excluded.parent();
     fill_excluded(&excluded, session);
 
@@ -51,16 +52,16 @@ pub fn build(session: &Rc<Session>) -> GtkBox {
 fn show_current(session: &Session, current: &gtk::Label, row: &Row) {
     let report = session.report();
     let game = report.as_ref().ok().and_then(|report| report.game());
-    current.set_text(game.map_or("未偵測到", |(name, _)| name));
+    current.set_text(game.map_or(tr("未偵測到"), |(name, _)| name));
     widgets::set_class(current, "muted", game.is_none());
     match &report {
         _ if game.is_some() => row.note("", false),
         Err(error) => row.note(error, true),
         Ok(_) if session.running() == Some(false) => {
-            row.note("面板尚未啟動，套用或預覽後會開始偵測。", false);
+            row.note(tr("面板尚未啟動，套用或預覽後會開始偵測。"), false);
         }
         // Says what to do about it, as the HUD's diagnostics do.
-        Ok(report) => row.note(report.row("遊戲程序").map_or("", |row| &row.text), false),
+        Ok(report) => row.note(report.row("process").map_or("", |row| &row.text), false),
     }
 }
 
@@ -75,18 +76,18 @@ fn fill_excluded(card: &GtkBox, session: &Rc<Session>) {
         let line = GtkBox::new(Orientation::Horizontal, 8);
         line.set_hexpand(true);
         let owner = Rc::clone(session);
-        let name = widgets::entry(&program.name, "執行檔名稱", move |text| {
+        let name = widgets::entry(&program.name, tr("執行檔名稱"), move |text| {
             owner.edit(|config| config.blacklist[index].name = text.trim().into());
         });
-        name.update_property(&[Property::Label("執行檔名稱")]);
+        name.update_property(&[Property::Label(tr("執行檔名稱"))]);
         line.append(&name);
         let owner = Rc::clone(session);
         line.append(&widgets::switch(
-            "排除此程式",
+            tr("排除此程式"),
             program.enabled,
             move |on| owner.edit(|config| config.blacklist[index].enabled = on),
         ));
-        let remove = widgets::button("移除", "quiet");
+        let remove = widgets::button(tr("移除"), "quiet");
         let (owner, list) = (Rc::clone(session), card.downgrade());
         remove.connect_clicked(move |_| {
             owner.edit(|config| {
@@ -99,7 +100,7 @@ fn fill_excluded(card: &GtkBox, session: &Rc<Session>) {
         line.append(&remove);
         widgets::row(card, "", &line);
     }
-    let add = widgets::button("新增", "tinted");
+    let add = widgets::button(tr("新增"), "tinted");
     let (owner, list) = (Rc::clone(session), card.downgrade());
     add.connect_clicked(move |_| {
         owner.edit(|config| {
@@ -123,9 +124,9 @@ fn fill_excluded(card: &GtkBox, session: &Rc<Session>) {
         }
     });
     let title = if entries.is_empty() {
-        "沒有排除的程式"
+        tr("沒有排除的程式")
     } else {
-        "其他程式"
+        tr("其他程式")
     };
     widgets::row(card, title, &add);
 }
@@ -145,7 +146,7 @@ fn selector_text(steam_app_id: u32, executable: &str) -> String {
 
 /// `steam:1234` or `exe:name`, the same selectors `--profiles save` takes.
 fn parse_selector(text: &str) -> Result<(u32, String), String> {
-    let bad = || "對應遊戲格式應為 steam:APPID（非零）或 exe:執行檔名稱".to_string();
+    let bad = || tr("對應遊戲格式應為 steam:APPID（非零）或 exe:執行檔名稱").to_string();
     match text.trim().split_once(':').ok_or_else(bad)? {
         ("steam", id) => match id.trim().parse::<u32>() {
             Ok(id) if id != 0 => Ok((id, String::new())),
@@ -158,11 +159,11 @@ fn parse_selector(text: &str) -> Result<(u32, String), String> {
 
 /// A profile stores the settings on disk, never this window's unapplied edits.
 fn save_profile(name: &str, steam_app_id: u32, executable: &str) -> Result<(), String> {
-    let config = Config::load().map_err(|e| format!("無法讀取設定：{e}"))?;
+    let config = Config::load().map_err(|e| trf("無法讀取設定：{0}", &[&e]))?;
     ProfileStore::open_default()
         .and_then(|store| store.upsert_from_config(name, steam_app_id, executable, &config))
         .map(|_| ())
-        .map_err(|e| format!("無法儲存設定檔：{e}"))
+        .map_err(|e| trf("無法儲存設定檔：{0}", &[&e]))
 }
 
 struct ProfilesUi {
@@ -184,7 +185,7 @@ impl ProfilesUi {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
-        let store = ProfileStore::open_default().map_err(|e| format!("無法讀取設定檔：{e}"))?;
+        let store = ProfileStore::open_default().map_err(|e| trf("無法讀取設定檔：{0}", &[&e]))?;
         for profile in store.list() {
             self.add(session, profile);
         }
@@ -202,26 +203,26 @@ impl ProfilesUi {
         controls.append(&game);
         let name = profile.name.clone();
         let (ui, owner) = (Rc::downgrade(self), Rc::clone(session));
-        let overwrite = widgets::confirm_button("覆寫", move || {
+        let overwrite = widgets::confirm_button(tr("覆寫"), move || {
             if let Some(ui) = ui.upgrade() {
                 let result = if owner.dirty() {
-                    Err("請先套用變更，再儲存設定檔。".into())
+                    Err(tr("請先套用變更，再儲存設定檔。").into())
                 } else {
                     save_profile(&profile.name, profile.steam_app_id, &profile.executable)
                 };
                 ui.finish(&owner, result);
             }
         });
-        overwrite.set_tooltip_text(Some("以目前已套用的設定覆寫"));
+        overwrite.set_tooltip_text(Some(tr("以目前已套用的設定覆寫")));
         controls.append(&overwrite);
         let title = name.clone();
         let (ui, owner) = (Rc::downgrade(self), Rc::clone(session));
-        controls.append(&widgets::confirm_button("移除", move || {
+        controls.append(&widgets::confirm_button(tr("移除"), move || {
             if let Some(ui) = ui.upgrade() {
                 let result = ProfileStore::open_default()
                     .and_then(|store| store.remove(&name))
                     .map(|_| ())
-                    .map_err(|e| format!("無法移除設定檔：{e}"));
+                    .map_err(|e| trf("無法移除設定檔：{0}", &[&e]));
                 ui.finish(&owner, result);
             }
         }));
@@ -230,19 +231,19 @@ impl ProfilesUi {
 }
 
 fn profiles(page: &GtkBox, session: &Rc<Session>) {
-    let card = widgets::section(page, "遊戲設定檔");
+    let card = widgets::section(page, tr("遊戲設定檔"));
     let list = GtkBox::new(Orientation::Vertical, 0);
     list.add_css_class("rows");
     card.append(&list);
 
     let fields = GtkBox::new(Orientation::Horizontal, 8);
     fields.set_hexpand(true);
-    let name = widgets::entry("", "新設定檔名稱", |_| ());
-    name.update_property(&[Property::Label("設定檔名稱")]);
-    let selector = widgets::entry("", "steam:1234 或 exe:game", |_| ());
-    selector.update_property(&[Property::Label("對應遊戲（steam:APPID 或 exe:名稱）")]);
-    let current = widgets::button("目前遊戲", "quiet");
-    let save = widgets::button("儲存", "tinted");
+    let name = widgets::entry("", tr("新設定檔名稱"), |_| ());
+    name.update_property(&[Property::Label(tr("設定檔名稱"))]);
+    let selector = widgets::entry("", tr("steam:1234 或 exe:game"), |_| ());
+    selector.update_property(&[Property::Label(tr("對應遊戲（steam:APPID 或 exe:名稱）"))]);
+    let current = widgets::button(tr("目前遊戲"), "quiet");
+    let save = widgets::button(tr("儲存"), "tinted");
     fields.append(&name);
     fields.append(&selector);
     fields.append(&current);
@@ -288,7 +289,11 @@ fn profiles(page: &GtkBox, session: &Rc<Session>) {
         move |session: &Rc<Session>| {
             let filled = !ui.name.text().trim().is_empty() && !ui.selector.text().is_empty();
             save.set_sensitive(filled && !session.dirty());
-            save.set_tooltip_text(session.dirty().then_some("請先套用變更，再儲存設定檔。"));
+            save.set_tooltip_text(
+                session
+                    .dirty()
+                    .then_some(tr("請先套用變更，再儲存設定檔。")),
+            );
             let game = session.report().is_ok_and(|report| report.game().is_some());
             current.set_visible(game && ui.selector.text().is_empty());
         }

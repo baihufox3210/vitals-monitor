@@ -3,6 +3,7 @@
 //! The window never draws a HUD. It edits a draft and sends the differences through the same
 //! `--control` requests as the DMS dashboard, so both can be open and see one HUD.
 
+use crate::i18n::{tr, trf};
 use crate::{
     config::{Config, Metric, Patch},
     service,
@@ -35,7 +36,7 @@ pub struct Process {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Row {
-    pub label: String,
+    pub id: String,
     pub text: String,
     pub level: String,
 }
@@ -82,8 +83,8 @@ pub struct FrameTime {
 }
 
 impl Report {
-    pub fn row(&self, label: &str) -> Option<&Row> {
-        self.rows.iter().find(|row| row.label == label)
+    pub fn row(&self, id: &str) -> Option<&Row> {
+        self.rows.iter().find(|row| row.id == id)
     }
 
     /// The tracked game, once there is one.
@@ -107,7 +108,7 @@ pub async fn run(argv: &[&OsStr]) -> Result<String, String> {
     }
     let err = err.as_deref().unwrap_or("").trim();
     Err(if err.is_empty() {
-        "指令執行失敗。".into()
+        tr("指令執行失敗。").into()
     } else {
         err.into()
     })
@@ -139,6 +140,8 @@ pub struct Session {
     pub recording_notice: RefCell<String>,
     /// Which metrics show their details. Kept here so that reloading the pages keeps it.
     pub expanded: RefCell<HashSet<Metric>>,
+    /// The page being shown, kept for when the window is built again.
+    pub page: RefCell<String>,
     window_watchers: RefCell<Vec<Watcher>>,
     page_watchers: RefCell<Vec<Watcher>>,
     rebuild: RefCell<Option<Watcher>>,
@@ -163,6 +166,7 @@ impl Session {
             recording_busy: Cell::new(false),
             recording_notice: RefCell::default(),
             expanded: RefCell::default(),
+            page: RefCell::default(),
             window_watchers: RefCell::default(),
             page_watchers: RefCell::default(),
             rebuild: RefCell::default(),
@@ -224,6 +228,17 @@ impl Session {
 
     pub fn report(&self) -> Result<Report, String> {
         self.report.borrow().clone()
+    }
+
+    pub fn saved_language(&self) -> String {
+        self.saved.borrow().language.clone()
+    }
+
+    /// Forgets the widgets of a window that is about to be built again.
+    pub fn unwatch(&self) {
+        self.window_watchers.borrow_mut().clear();
+        self.page_watchers.borrow_mut().clear();
+        self.rebuild.borrow_mut().take();
     }
 
     /// Calls `watcher` now and after every change, for as long as the window exists.
@@ -288,7 +303,7 @@ impl Session {
         let notice = self
             .reload(None)
             .err()
-            .map(|e| (format!("無法讀取設定：{e}"), true));
+            .map(|e| (trf("無法讀取設定：{0}", &[&e]), true));
         *self.notice.borrow_mut() = notice;
         self.notify();
     }
@@ -310,8 +325,10 @@ impl Session {
             session.token.take();
             session
                 .reload(Some(&sent))
-                .map_err(|e| format!("已套用，但無法重新讀取設定：{e}"))?;
-            Ok("已套用".into())
+                .map_err(|e| trf("已套用，但無法重新讀取設定：{0}", &[&e]))?;
+            // A newly chosen language applies to this message too.
+            crate::i18n::set(&session.saved_language());
+            Ok(tr("已套用").into())
         });
     }
 
@@ -398,7 +415,7 @@ impl Session {
             }
             *session.report.borrow_mut() = reply
                 .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
-                .map_err(|e| format!("無法取得面板狀態：{e}"));
+                .map_err(|e| trf("無法取得面板狀態：{0}", &[&e]));
             session.notify();
         });
     }
@@ -415,7 +432,7 @@ impl Session {
         glib::spawn_future_local(async move {
             let reply = session.control(&[operation]).await.and_then(|text| {
                 serde_json::from_str::<Recording>(&text)
-                    .map_err(|e| format!("無法確認錄製狀態：{e}"))
+                    .map_err(|e| trf("無法確認錄製狀態：{0}", &[&e]))
             });
             session.recording_busy.set(false);
             match reply {
@@ -450,6 +467,7 @@ mod tests {
                 steam_app_id: None,
             },
             "rows": [crate::status::Row {
+                id: "gnumon",
                 label: "GNUMON",
                 text: "x".into(),
                 level: crate::status::Level::Warn,
@@ -458,7 +476,7 @@ mod tests {
         });
         let report: Report = serde_json::from_value(live).unwrap();
         assert_eq!(report.game(), Some(("game.exe", 0)));
-        assert_eq!(report.row("GNUMON").unwrap().level, "warn");
+        assert_eq!(report.row("gnumon").unwrap().level, "warn");
         assert!(!report.recording.active);
 
         let stopped = r#"{"version":1,"service":"stopped","rows":[]}"#;

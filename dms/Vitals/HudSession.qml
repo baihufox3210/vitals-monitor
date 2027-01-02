@@ -18,6 +18,54 @@ Item {
     property bool dirty: false
     property bool failed: false
     property string message: ""
+
+    // The saved choice, and what following the system means to the binary.
+    property string language: ""
+    property string systemLanguage: {
+        const locale = Qt.locale().name;
+        if (/^zh_(TW|HK|MO)/.test(locale))
+            return "zh_TW";
+        const short = locale.split("_")[0];
+        const codes = languages.map(entry => entry.id);
+        return ({zh: "zh_CN", pt: "pt_BR"})[short] ?? (codes.indexOf(short) >= 0 ? short : "en");
+    }
+    readonly property string shownLanguage: language || systemLanguage
+    // Translations of the Traditional Chinese texts; that language needs none.
+    property var table: ({})
+    // The same names and order as `i18n::LANGUAGES`.
+    readonly property var languages: [
+        {id: "zh_TW", label: "繁體中文"},
+        {id: "zh_CN", label: "简体中文"},
+        {id: "en", label: "English"},
+        {id: "ja", label: "日本語"},
+        {id: "ko", label: "한국어"},
+        {id: "es", label: "Español"},
+        {id: "fr", label: "Français"},
+        {id: "de", label: "Deutsch"},
+        {id: "pt_BR", label: "Português (Brasil)"},
+        {id: "ru", label: "Русский"},
+        {id: "it", label: "Italiano"},
+        {id: "pl", label: "Polski"},
+        {id: "tr", label: "Türkçe"},
+        {id: "vi", label: "Tiếng Việt"}
+    ]
+
+    function tr(key, args) {
+        // A "context|" prefix only tells equal Chinese texts apart.
+        const text = table[key] ?? key.slice(key.indexOf("|") + 1);
+        return args ? text.replace(/\{(\d)\}/g, (all, i) => args[i] ?? all) : text;
+    }
+
+    onShownLanguageChanged: {
+        if (shownLanguage === "zh_TW")
+            table = {};
+    }
+
+    FileView {
+        path: session.shownLanguage === "zh_TW" ? "" : Qt.resolvedUrl("i18n/" + session.shownLanguage + ".json").toString().replace("file://", "")
+        blockLoading: true
+        onLoaded: session.table = JSON.parse(text())
+    }
     // Opaque preview owner sent to the service. It stays the same across preview updates and is
     // replaced after a stop or apply, so a late stop from this page can never close a newer preview.
     property string previewToken: ""
@@ -147,14 +195,14 @@ Item {
         const note = (text, level) => ({
                 rows: [
                     {
-                        label: "狀態",
+                        id: "state",
                         text: text,
                         level: level
                     }
                 ]
             });
         if (code !== 0 || status !== 0) {
-            const problem = "無法取得診斷資料：" + (statusError.text.trim() || "請確認已安裝較新的 Vitals Monitor。");
+            const problem = session.tr("無法取得診斷資料：{0}", [statusError.text.trim() || session.tr("請確認已安裝較新的 Vitals Monitor。")]);
             diagnostics = note(problem, "warn");
             acceptRecording(null, problem, true);
             return;
@@ -162,25 +210,25 @@ Item {
         try {
             const data = JSON.parse(statusOutput.text);
             if (data.service === "stopped") {
-                diagnostics = note("Vitals Monitor 服務尚未啟動。按「預覽」或「套用」後會啟動並開始診斷。", "info");
+                diagnostics = note(session.tr("Vitals Monitor 服務尚未啟動。按「預覽」或「套用」後會啟動並開始診斷。"), "info");
                 acceptRecording({active: false}, "", true);
             } else {
                 diagnostics = data;
                 acceptRecording(data.recording, "", true);
             }
         } catch (error) {
-            const problem = "診斷資料格式不相容，請更新 Vitals Monitor 執行檔。";
+            const problem = session.tr("診斷資料格式不相容，請更新 Vitals Monitor 執行檔。");
             diagnostics = note(problem, "warn");
             acceptRecording(null, problem, true);
         }
     }
 
-    function statusRow(label) {
-        return diagnostics?.rows?.find(row => row.label === label) ?? null;
+    function statusRow(id) {
+        return diagnostics?.rows?.find(row => row.id === id) ?? null;
     }
 
     function missing(code) {
-        return code === 127 ? "找不到 Vitals Monitor，請確認已安裝至 ~/.local/bin/vitals-monitor。" : "";
+        return code === 127 ? session.tr("找不到 Vitals Monitor，請確認已安裝至 {0}。", [session.executable]) : "";
     }
 
     function loadGpus() {
@@ -196,7 +244,7 @@ Item {
         gpusLoaded = true;
         if (code !== 0 || status !== 0) {
             gpus = [];
-            gpuError = missing(code) || gpuStderr.text.trim() || "無法列出 GPU，請更新 Vitals Monitor 執行檔。";
+            gpuError = missing(code) || gpuStderr.text.trim() || session.tr("無法列出 GPU，請更新 Vitals Monitor 執行檔。");
             return;
         }
         try {
@@ -207,7 +255,7 @@ Item {
             gpuError = "";
         } catch (error) {
             gpus = [];
-            gpuError = "GPU 清單格式不相容，請更新 Vitals Monitor 執行檔。";
+            gpuError = session.tr("GPU 清單格式不相容，請更新 Vitals Monitor 執行檔。");
         }
     }
 
@@ -247,7 +295,7 @@ Item {
         const op = profileOp;
         if (code !== 0 || status !== 0) {
             profileFailed = true;
-            profileMessage = missing(code) || profileError.text.trim() || "設定檔指令執行失敗，請更新 Vitals Monitor 執行檔。";
+            profileMessage = missing(code) || profileError.text.trim() || session.tr("設定檔指令執行失敗，請更新 Vitals Monitor 執行檔。");
             return;
         }
         if (op === "list") {
@@ -259,7 +307,7 @@ Item {
                 profilesLoaded = true;
             } catch (error) {
                 profileFailed = true;
-                profileMessage = "設定檔清單格式不相容，請更新 Vitals Monitor 執行檔。";
+                profileMessage = session.tr("設定檔清單格式不相容，請更新 Vitals Monitor 執行檔。");
             }
             if (profileReload)
                 Qt.callLater(loadProfiles);
@@ -268,7 +316,7 @@ Item {
         if (op === "save")
             profileSaved();
         profileFailed = false;
-        profileMessage = profileOutput.text.trim() || (op === "save" ? "設定檔已儲存。" : "設定檔已移除。");
+        profileMessage = profileOutput.text.trim() || (op === "save" ? session.tr("設定檔已儲存。") : session.tr("設定檔已移除。"));
         // Not restarted from inside onExited: the process has not finished tearing down yet.
         Qt.callLater(loadProfiles);
     }
@@ -288,7 +336,7 @@ Item {
         if (closing)
             return;
         if (code !== 0 || status !== 0) {
-            acceptRecording(null, missing(code) || recordError.text.trim() || "錄製指令執行失敗。", false);
+            acceptRecording(null, missing(code) || recordError.text.trim() || session.tr("錄製指令執行失敗。"), false);
             return;
         }
         let report = null;
@@ -307,7 +355,7 @@ Item {
             recording = null;
             if (!poll || recordMessage === "" || recordMessageFromStatus) {
                 recordFailed = true;
-                recordMessage = problem || "錄製回覆格式不相容，請更新 Vitals Monitor 執行檔。";
+                recordMessage = problem || session.tr("錄製回覆格式不相容，請更新 Vitals Monitor 執行檔。");
                 recordMessageFromStatus = poll;
             }
             return;
@@ -333,7 +381,7 @@ Item {
         if ((op === "apply" || op === "preview") && !draft.auto_detect && !draft.target.trim()) {
             targetRequired();
             failed = true;
-            message = "請輸入遊戲執行檔名稱。";
+            message = session.tr("請輸入遊戲執行檔名稱。");
             return;
         }
         failed = false;
@@ -364,7 +412,7 @@ Item {
         requestToken = "";
         failed = code !== 0 || status !== 0;
         if (failed) {
-            message = code === 127 ? "找不到 Vitals Monitor，請確認已安裝至 ~/.local/bin/vitals-monitor。" : requestError.text.trim() || "Vitals Monitor 指令執行失敗。";
+            message = code === 127 ? session.tr("找不到 Vitals Monitor，請確認已安裝至 {0}。", [session.executable]) : requestError.text.trim() || session.tr("Vitals Monitor 指令執行失敗。");
             // A first preview that failed owns nothing; start the next attempt with a fresh owner.
             if (op === "preview" && !preview && token === previewToken)
                 previewToken = "";
@@ -372,7 +420,7 @@ Item {
             try {
                 const data = JSON.parse(requestOutput.text);
                 if (!data || !Array.isArray(data.tiles) || typeof data.target !== "string" || (data.blacklist !== undefined && !Array.isArray(data.blacklist)))
-                    throw new Error("設定格式不相容，請更新 Vitals Monitor 執行檔。");
+                    throw new Error(session.tr("設定格式不相容，請更新 Vitals Monitor 執行檔。"));
                 blacklist.clear();
                 for (const entry of data.blacklist ?? [])
                     blacklist.append({
@@ -381,13 +429,17 @@ Item {
                     });
                 capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
                 delete data.capabilities;
+                language = data.language ?? "";
+                if (data.system_language)
+                    systemLanguage = data.system_language;
+                delete data.system_language;
                 touched = {};
                 savedTiles = data.tiles;
                 draft = data;
                 dirty = false;
             } catch (error) {
                 failed = true;
-                message = "無法讀取設定：" + error.message;
+                message = session.tr("無法讀取設定：{0}", [error.message]);
             }
         } else {
             preview = op === "preview";
@@ -409,8 +461,9 @@ Item {
                 dirty = false;
                 touched = {};
                 savedTiles = draft.tiles;
+                language = draft.language ?? "";
             }
-            message = op === "apply" ? "設定已套用。" : op === "preview" ? "預覽中，尚未儲存。" : "預覽已關閉。";
+            message = op === "apply" ? session.tr("設定已套用。") : op === "preview" ? session.tr("預覽中，尚未儲存。") : session.tr("預覽已關閉。");
         }
         operation = "";
         if (!live && preview && op !== "stop-preview")

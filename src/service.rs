@@ -5,6 +5,7 @@
 //! entry often never reach, and some systems have no systemd at all. There the HUD is started
 //! directly instead. Either way it owns [`BUS_NAME`], so the bus says whether it is running.
 
+use crate::i18n::{tr, trf};
 use gtk::{
     gio,
     glib::{self, variant::ToVariant},
@@ -46,12 +47,14 @@ fn systemctl(args: &[&str]) -> Result<String, String> {
         .args(args)
         .arg(UNIT)
         .output()
-        .map_err(|e| format!("無法執行 systemctl：{e}"))?;
+        .map_err(|e| trf("無法執行 systemctl：{0}", &[&e]))?;
     if !output.status.success() {
-        return Err(format!(
-            "systemctl ({})：{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+        return Err(trf(
+            "systemctl ({0})：{1}",
+            &[
+                &output.status,
+                &String::from_utf8_lossy(&output.stderr).trim(),
+            ],
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -68,7 +71,7 @@ pub fn running() -> Result<bool, String> {
         Ok(state) => match state.as_str() {
             "active" | "reloading" => Ok(true),
             "inactive" | "failed" => Ok(false),
-            state => Err(format!("無法確認面板服務狀態（{state}），請稍後再試。")),
+            state => Err(trf("無法確認面板服務狀態（{0}），請稍後再試。", &[&state])),
         },
         Err(_) if bus.is_ok() => Ok(false),
         Err(error) => Err(error),
@@ -92,7 +95,7 @@ pub fn start() -> Result<(), String> {
 /// Runs the HUD outside systemd. It outlives this process, so its output goes to a file rather
 /// than to a pipe that would break.
 fn spawn() -> Result<(), String> {
-    let failed = |e: std::io::Error| format!("無法啟動面板：{e}");
+    let failed = |e: std::io::Error| trf("無法啟動面板：{0}", &[&e]);
     let log: PathBuf = glib::user_runtime_dir().join("vitals-monitor-hud.log");
     let output = File::create(&log).map_err(failed)?;
     let mut hud = Command::new(std::env::current_exe().map_err(failed)?)
@@ -113,14 +116,14 @@ fn spawn() -> Result<(), String> {
         if let Some(status) = hud.try_wait().map_err(failed)? {
             let reason = std::fs::read_to_string(&log).unwrap_or_default();
             return Err(match reason.trim() {
-                "" => format!("面板啟動後隨即結束（{status}）"),
-                reason => format!("無法啟動面板：{reason}"),
+                "" => trf("面板啟動後隨即結束（{0}）", &[&status]),
+                reason => trf("無法啟動面板：{0}", &[&reason]),
             });
         }
         if Instant::now() >= deadline {
             let _ = hud.kill();
             let _ = hud.wait();
-            return Err("面板啟動逾時。".into());
+            return Err(tr("面板啟動逾時。").into());
         }
         thread::sleep(Duration::from_millis(50));
     }
