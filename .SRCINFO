@@ -14,6 +14,7 @@ pkgbase = vitals-monitor-git
 	depends = gtk4-layer-shell
 	depends = systemd
 	optdepends = nvidia-utils: NVIDIA GPU and VRAM metrics
+	optdepends = xorg-xwayland: the HUD on GNOME
 	optdepends = dms-shell: DMS dashboard integration
 	provides = vitals-monitor
 	conflicts = vitals-monitor
